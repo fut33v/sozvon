@@ -1,16 +1,30 @@
 import Foundation
 
 enum TranscriptSpeaker: String, Codable, Hashable, Sendable {
+    case mixed
     case me
     case them
 
     var title: String {
         switch self {
+        case .mixed:
+            return "Оба"
         case .me:
             return "Я"
         case .them:
             return "Собеседник"
         }
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        self = TranscriptSpeaker(rawValue: rawValue) ?? .mixed
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -33,6 +47,15 @@ extension Array where Element == TranscriptSegment {
 }
 
 extension TranscriptSegment {
+    func offset(by seconds: TimeInterval) -> TranscriptSegment {
+        TranscriptSegment(
+            speaker: speaker,
+            startSeconds: startSeconds + seconds,
+            endSeconds: endSeconds + seconds,
+            text: text
+        )
+    }
+
     static func timecode(for seconds: TimeInterval) -> String {
         let total = Int(seconds.rounded(.down))
         let hours = total / 3600

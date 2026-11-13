@@ -4,12 +4,14 @@ import AVFoundation
 final class AudioSessionRecorder {
     private let queue = DispatchQueue(label: "local.call-listener.audio-recorder")
     private let url: URL
+    private let health: AudioHealthMonitor
     private var audioFile: AVAudioFile?
     private var isStopped = false
     private let reportError: (String) -> Void
 
     init(url: URL, format: AVAudioFormat? = nil, reportError: @escaping (String) -> Void) throws {
         self.url = url
+        health = AudioHealthMonitor(context: "recording=\(url.deletingPathExtension().lastPathComponent)")
         self.reportError = reportError
 
         if let format {
@@ -18,7 +20,11 @@ final class AudioSessionRecorder {
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        guard let copiedBuffer = buffer.deepCopy() else { return }
+        health.observe(buffer)
+        guard let copiedBuffer = buffer.deepCopy() else {
+            Diagnostics.event("recording.copy.failed", "recording=\(url.lastPathComponent)", throttleKey: "recording.copy")
+            return
+        }
 
         queue.async { [weak self] in
             guard let self, !self.isStopped else { return }
@@ -33,7 +39,9 @@ final class AudioSessionRecorder {
 
                 guard let audioFile = self.audioFile else { return }
                 try audioFile.write(from: copiedBuffer)
+                self.health.wrote(copiedBuffer)
             } catch {
+                Diagnostics.event("recording.write.failed", "recording=\(self.url.lastPathComponent) \(Diagnostics.error(error))", throttleKey: self.url.lastPathComponent)
                 self.reportError("Не удалось записать аудио")
             }
         }
@@ -44,6 +52,7 @@ final class AudioSessionRecorder {
             // Without this flag a late buffer would recreate the file and wipe the take.
             isStopped = true
             audioFile = nil
+            health.stop()
         }
     }
 }

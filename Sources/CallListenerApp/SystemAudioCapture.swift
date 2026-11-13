@@ -37,6 +37,10 @@ final class SystemAudioCapture: NSObject {
     private var stream: SCStream?
     private var audioConverter: AVAudioConverter?
     private let targetFormat = SystemAudioCapture.speechFormat
+    private var trailingSilentSpeechBuffersRemaining = 0
+    private var forwardedBuffers = 0
+    private var filteredBuffers = 0
+    private var lastDiagnosticTime: TimeInterval = 0
 
     init(
         appendSpeechBuffer: @escaping (AVAudioPCMBuffer) -> Void,
@@ -49,6 +53,7 @@ final class SystemAudioCapture: NSObject {
     }
 
     func start() async throws {
+        Diagnostics.event("capture.system.start", Diagnostics.audioRoute())
         let content = try await SCShareableContent.current
 
         guard let display = content.displays.first else {
@@ -82,8 +87,10 @@ final class SystemAudioCapture: NSObject {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             stream.startCapture { error in
                 if let error {
+                    Diagnostics.event("capture.system.start.failed", Diagnostics.error(error))
                     continuation.resume(throwing: error)
                 } else {
+                    Diagnostics.event("capture.system.started")
                     continuation.resume(returning: ())
                 }
             }
@@ -94,7 +101,10 @@ final class SystemAudioCapture: NSObject {
         guard let stream else { return }
         self.stream = nil
 
-        stream.stopCapture { _ in }
+        Diagnostics.event("capture.system.stop.requested")
+        stream.stopCapture { error in
+            Diagnostics.event("capture.system.stopped", error.map { Diagnostics.error($0) } ?? "ok")
+        }
     }
 
     private func handle(sampleBuffer: CMSampleBuffer) {
@@ -107,10 +117,21 @@ final class SystemAudioCapture: NSObject {
             }
 
             let speechBuffer = try makeSpeechBuffer(from: sourceBuffer)
-            if speechBuffer.frameLength > 0 {
+            if speechBuffer.frameLength > 0, shouldAppendSpeechBuffer(speechBuffer) {
                 appendSpeechBuffer(speechBuffer)
+                forwardedBuffers += 1
+            } else {
+                filteredBuffers += 1
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            if now - lastDiagnosticTime >= 10 {
+                Diagnostics.event("capture.system.speech_feed", "forwarded_buffers=\(forwardedBuffers) filtered_or_empty_buffers=\(filteredBuffers)")
+                forwardedBuffers = 0
+                filteredBuffers = 0
+                lastDiagnosticTime = now
             }
         } catch {
+            Diagnostics.event("capture.system.buffer.failed", Diagnostics.error(error), throttleKey: "system.buffer")
             reportError(error.localizedDescription)
         }
     }
@@ -195,6 +216,20 @@ final class SystemAudioCapture: NSObject {
         audioConverter = converter
         return converter
     }
+
+    private func shouldAppendSpeechBuffer(_ buffer: AVAudioPCMBuffer) -> Bool {
+        if buffer.containsAudibleSignal {
+            trailingSilentSpeechBuffersRemaining = 24
+            return true
+        }
+
+        guard trailingSilentSpeechBuffersRemaining > 0 else {
+            return false
+        }
+
+        trailingSilentSpeechBuffersRemaining -= 1
+        return true
+    }
 }
 
 extension SystemAudioCapture: SCStreamOutput {
@@ -208,8 +243,40 @@ extension SystemAudioCapture: SCStreamOutput {
     }
 }
 
+private extension AVAudioPCMBuffer {
+    var containsAudibleSignal: Bool {
+        guard frameLength > 0,
+              let floatChannelData else {
+            return true
+        }
+
+        let frameCount = Int(frameLength)
+        let channelCount = Int(format.channelCount)
+        let step = max(1, frameCount / 512)
+        var peak: Float = 0
+
+        for channel in 0..<channelCount {
+            let samples = floatChannelData[channel]
+            var frame = 0
+
+            while frame < frameCount {
+                peak = max(peak, abs(samples[frame]))
+
+                if peak > 0.00005 {
+                    return true
+                }
+
+                frame += step
+            }
+        }
+
+        return false
+    }
+}
+
 extension SystemAudioCapture: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
+        Diagnostics.event("capture.system.stopped.unexpectedly", Diagnostics.error(error))
         reportError(error.localizedDescription)
     }
 }

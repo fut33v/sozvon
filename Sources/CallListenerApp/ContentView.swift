@@ -198,6 +198,18 @@ struct ContentView: View {
             .help(selectedSessionIsPlaying ? "Пауза" : "Воспроизвести")
             .disabled(!transcriber.canPlaySelectedAudio)
 
+            if transcriber.canSelectMixedPlaybackAudio {
+                Picker("", selection: $transcriber.selectedPlaybackAudioMode) {
+                    ForEach(PlaybackAudioMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 164)
+                .help("Что воспроизводить: только собеседника или оба голоса")
+            }
+
             Text(Self.durationText(for: transcriber.playbackCurrentTime))
                 .font(.system(size: 12, design: .monospaced))
                 .foregroundStyle(.secondary)
@@ -350,13 +362,10 @@ struct ContentView: View {
 
     private var transcriptArea: some View {
         ZStack(alignment: .topLeading) {
-            ScrollView {
-                Text(transcriber.transcript.isEmpty ? "Текст появится здесь" : transcriber.transcript)
-                    .font(.system(size: 17, design: .rounded))
-                    .foregroundStyle(transcriber.transcript.isEmpty ? .secondary : .primary)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
-                    .padding(24)
+            if transcriber.showsSplitTranscript {
+                splitTranscriptArea
+            } else {
+                combinedTranscriptArea
             }
 
             if transcriber.isActive && transcriber.selectedSessionID == transcriber.activeSessionID {
@@ -372,6 +381,75 @@ struct ContentView: View {
                 .background(.regularMaterial, in: Capsule())
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .topTrailing)
+            }
+        }
+    }
+
+    private var combinedTranscriptArea: some View {
+        ScrollView {
+            Text(transcriber.transcript.isEmpty ? "Текст появится здесь" : transcriber.transcript)
+                .font(.system(size: 17, design: .rounded))
+                .foregroundStyle(transcriber.transcript.isEmpty ? .secondary : .primary)
+                .textSelection(.enabled)
+                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .padding(24)
+        }
+    }
+
+    private var splitTranscriptArea: some View {
+        GeometryReader { geometry in
+            // Keep both speakers visible even when the transcript area is short.
+            let ownPaneHeight = min(190, max(0, geometry.size.height - 1) * 0.4)
+
+            VStack(spacing: 0) {
+                transcriptPane(
+                    title: "Собеседник",
+                    systemImage: "speaker.wave.2",
+                    text: transcriber.counterpartTranscript,
+                    emptyText: "Текст собеседника появится здесь"
+                )
+                .frame(maxHeight: .infinity)
+
+                Divider()
+
+                transcriptPane(
+                    title: "Мои фразы",
+                    systemImage: "mic",
+                    text: transcriber.ownTranscript,
+                    emptyText: "Мои фразы появятся здесь"
+                )
+                .frame(height: ownPaneHeight)
+                .background(Color(nsColor: .textBackgroundColor))
+            }
+        }
+    }
+
+    private func transcriptPane(
+        title: String,
+        systemImage: String,
+        text: String,
+        emptyText: String
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Label(title, systemImage: systemImage)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.secondary)
+
+                Spacer()
+            }
+            .padding(.horizontal, 22)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
+
+            ScrollView {
+                Text(text.isEmpty ? emptyText : text)
+                    .font(.system(size: 16, design: .rounded))
+                    .foregroundStyle(text.isEmpty ? .secondary : .primary)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .padding(.horizontal, 22)
+                    .padding(.bottom, 18)
             }
         }
     }
@@ -408,11 +486,11 @@ struct ContentView: View {
     }
 
     private var selectedSessionMatchesPlayback: Bool {
-        transcriber.playbackSessionID == transcriber.selectedSessionID
+        transcriber.playbackMatchesSelectedAudio
     }
 
     private var selectedSessionDuration: TimeInterval {
-        transcriber.selectedSession?.durationSeconds ?? 0
+        transcriber.selectedPlaybackDurationEstimate
     }
 
     private static let shortDateFormatter: DateFormatter = {

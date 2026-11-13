@@ -102,6 +102,7 @@ struct WhisperTranscriber {
         inputs: [Input],
         language: SpeechLanguage,
         vocabulary: [String],
+        threadCount: Int? = nil,
         progress: @escaping (String) -> Void
     ) throws -> [TranscriptSegment] {
         let binary = binaryURL
@@ -136,7 +137,8 @@ struct WhisperTranscriber {
                 wavURL: wavURL,
                 outputBase: outputBase,
                 language: language,
-                vocabulary: vocabulary
+                vocabulary: vocabulary,
+                threadCount: threadCount
             )
 
             let jsonURL = URL(fileURLWithPath: outputBase.path + ".json")
@@ -156,7 +158,8 @@ struct WhisperTranscriber {
         wavURL: URL,
         outputBase: URL,
         language: SpeechLanguage,
-        vocabulary: [String]
+        vocabulary: [String],
+        threadCount: Int?
     ) throws {
         var arguments = [
             "--model", model.path,
@@ -165,7 +168,7 @@ struct WhisperTranscriber {
             "--output-json",
             "--output-file", outputBase.path,
             "--no-prints",
-            "--threads", String(max(2, ProcessInfo.processInfo.activeProcessorCount - 2))
+            "--threads", String(threadCount ?? max(2, ProcessInfo.processInfo.activeProcessorCount - 2))
         ]
 
         // Silence between utterances is where Whisper likes to hallucinate;
@@ -191,10 +194,17 @@ struct WhisperTranscriber {
         process.standardError = errorPipe
         process.standardOutput = Pipe()
 
-        try process.run()
+        let diagnosticJob = UUID().uuidString
+        let started = ProcessInfo.processInfo.systemUptime
+        Diagnostics.event("whisper.process.start", "job=\(diagnosticJob) model=\(model.lastPathComponent) threads=\(threadCount ?? max(2, ProcessInfo.processInfo.activeProcessorCount - 2)) vad=\(vadModelURL != nil)")
+        do { try process.run() } catch {
+            Diagnostics.event("whisper.process.launch.failed", "job=\(diagnosticJob) \(Diagnostics.error(error))")
+            throw error
+        }
 
         let errorData = errorPipe.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
+        Diagnostics.event("whisper.process.exit", "job=\(diagnosticJob) code=\(process.terminationStatus) elapsed_s=\(ProcessInfo.processInfo.systemUptime - started)")
 
         guard process.terminationStatus == 0 else {
             throw WhisperError.processFailed(

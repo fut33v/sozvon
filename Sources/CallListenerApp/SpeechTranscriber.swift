@@ -25,6 +25,15 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var isStarting = false
     @Published private(set) var copyButtonTitle = "Скопировать"
     @Published private(set) var playbackSessionID: RecordingSession.ID?
+    @Published var selectedPlaybackAudioMode: PlaybackAudioMode = .primary {
+        didSet {
+            guard oldValue != selectedPlaybackAudioMode else { return }
+
+            Task { @MainActor in
+                stopPlayback(resetPosition: true)
+            }
+        }
+    }
     @Published private(set) var isPlaying = false
     @Published private(set) var playbackCurrentTime: TimeInterval = 0
     @Published private(set) var playbackDuration: TimeInterval = 0
@@ -37,17 +46,35 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     private let store = RecordingStore()
     private let audioEngine = AVAudioEngine()
     private var channels: [TranscriptSpeaker: ChannelPipeline] = [:]
+    private var completedChannelSegments: [TranscriptSpeaker: [TranscriptSegment]] = [:]
+    private var liveWhisperSegments: [TranscriptSpeaker: [TranscriptSegment]] = [:]
+    private var liveWhisperTask: Task<Void, Never>?
+    private var liveWhisperChunkRecorder: LiveWhisperChunkRecorder?
     private var systemAudioCapture: SystemAudioCapture?
     private var audioPlayer: AVAudioPlayer?
+    private var mixedPlaybackEngine: AVAudioEngine?
+    private var mixedPlaybackNodes: [AVAudioPlayerNode] = []
+    private var mixedPlaybackFiles: [AVAudioFile] = []
+    private var mixedPlaybackStartedAt: Date?
+    private var mixedPlaybackOffset: TimeInterval = 0
+    private var loadedPlaybackAudioMode: PlaybackAudioMode?
     private var playbackTimer: Timer?
     private var copyResetWorkItem: DispatchWorkItem?
     private var sharedCurrentSessionID: RecordingSession.ID?
+    private var diagnosticTimer: Timer?
+    private var engineObserver: NSObjectProtocol?
+    private var diagnosticRoute = ""
+    private var lastRecognitionUpdate: [TranscriptSpeaker: Date] = [:]
     private var lastPersistDate: Date?
     private var pendingPersistWorkItem: DispatchWorkItem?
 
     override init() {
         super.init()
 
+        Diagnostics.event("app.start", "pid=\(ProcessInfo.processInfo.processIdentifier) os=\(ProcessInfo.processInfo.operatingSystemVersionString)")
+        engineObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: audioEngine, queue: nil) { _ in
+            Diagnostics.event("audio.engine.configuration.changed", Diagnostics.audioRoute())
+        }
         sessions = store.loadSessions()
         migrateTranscriptDirectoriesIfNeeded()
         selectedSessionID = sessions.first?.id
@@ -62,6 +89,32 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
     }
 
+    deinit {
+        diagnosticTimer?.invalidate()
+        if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
+    }
+
+    @MainActor
+    private func startDiagnostics(session: RecordingSession) {
+        lastRecognitionUpdate.removeAll()
+        diagnosticRoute = Diagnostics.audioRoute()
+        Diagnostics.event("session.start", "session=\(session.id) source=\(session.source.rawValue) language=\(session.language.rawValue) \(diagnosticRoute)")
+        diagnosticTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let id = self.activeSessionID else { return }
+                let route = Diagnostics.audioRoute()
+                if route != self.diagnosticRoute {
+                    Diagnostics.event("audio.route.changed", "session=\(id) old=[\(self.diagnosticRoute)] new=[\(route)]")
+                    self.diagnosticRoute = route
+                }
+                for (speaker, pipeline) in self.channels {
+                    let age = self.lastRecognitionUpdate[speaker].map { String(Int(Date().timeIntervalSince($0))) } ?? "never"
+                    Diagnostics.event("recognition.health", "session=\(id) speaker=\(speaker.rawValue) task_state=\(pipeline.task.map { String($0.state.rawValue) } ?? "none") result_age_s=\(age) mic_engine_running=\(self.audioEngine.isRunning)")
+                }
+            }
+        }
+    }
+
     var isActive: Bool {
         isListening || isStarting
     }
@@ -73,6 +126,18 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
     var transcript: String {
         selectedSession?.displayTranscript ?? ""
+    }
+
+    var showsSplitTranscript: Bool {
+        selectedSession?.source.labelsSpeakers == true
+    }
+
+    var counterpartTranscript: String {
+        separatedTranscript(for: [.them, .mixed])
+    }
+
+    var ownTranscript: String {
+        separatedTranscript(for: [.me])
     }
 
     var selectedMicAudioURL: URL? {
@@ -102,10 +167,58 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         selectedTranscriptURL?.path ?? ""
     }
 
+    var canSelectMixedPlaybackAudio: Bool {
+        guard let selectedSession,
+              selectedSession.id != activeSessionID,
+              let micURL = store.micAudioURL(for: selectedSession) else {
+            return false
+        }
+
+        return FileManager.default.fileExists(atPath: store.audioURL(for: selectedSession).path)
+            && FileManager.default.fileExists(atPath: micURL.path)
+    }
+
+    var playbackMatchesSelectedAudio: Bool {
+        playbackSessionID == selectedSessionID
+            && loadedPlaybackAudioMode == effectivePlaybackAudioMode
+    }
+
+    var selectedPlaybackDurationEstimate: TimeInterval {
+        guard let selectedSession else { return 0 }
+
+        if effectivePlaybackAudioMode == .mixed {
+            let primaryDuration = audioDuration(at: store.audioURL(for: selectedSession))
+            let micDuration = store.micAudioURL(for: selectedSession).map { audioDuration(at: $0) } ?? 0
+            return max(primaryDuration, micDuration, selectedSession.durationSeconds)
+        }
+
+        return max(audioDuration(at: store.audioURL(for: selectedSession)), selectedSession.durationSeconds)
+    }
+
+    private var selectedDisplaySegments: [TranscriptSegment] {
+        guard let selectedSession else { return [] }
+
+        if selectedSession.preferredTranscriptKind == .whisper,
+           let whisperSegments = selectedSession.whisperSegments,
+           !whisperSegments.isEmpty {
+            return whisperSegments
+        }
+
+        return selectedSession.segments ?? []
+    }
+
+    private var effectivePlaybackAudioMode: PlaybackAudioMode {
+        selectedPlaybackAudioMode == .mixed && canSelectMixedPlaybackAudio ? .mixed : .primary
+    }
+
     var canPlaySelectedAudio: Bool {
         guard let selectedSession,
               selectedSession.id != activeSessionID else {
             return false
+        }
+
+        if effectivePlaybackAudioMode == .mixed {
+            return canSelectMixedPlaybackAudio
         }
 
         return FileManager.default.fileExists(atPath: store.audioURL(for: selectedSession).path)
@@ -116,6 +229,14 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             return .red
         }
         return canStart ? .secondary : .orange
+    }
+
+    private func separatedTranscript(for speakers: Set<TranscriptSpeaker>) -> String {
+        selectedDisplaySegments
+            .filter { speakers.contains($0.speaker) }
+            .sorted { $0.startSeconds < $1.startSeconds }
+            .map { "[\(TranscriptSegment.timecode(for: $0.startSeconds))] \($0.text)" }
+            .joined(separator: "\n")
     }
 
     var wordCountText: String {
@@ -230,6 +351,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
         let source = selectedAudioSource
         let session = createSession()
+        startDiagnostics(session: session)
 
         do {
             if source.capturesSystemAudio {
@@ -237,7 +359,8 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
                     speaker: .them,
                     locale: locale,
                     audioURL: store.audioURL(for: session),
-                    format: nil
+                    format: nil,
+                    transcribesLive: source.capturesSystemAudio
                 )
                 channels[.them] = pipeline
                 try await startSystemAudioCapture(pipeline: pipeline)
@@ -264,16 +387,43 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
                     speaker: .me,
                     locale: locale,
                     audioURL: micURL,
-                    format: inputFormat
+                    format: inputFormat,
+                    transcribesLive: source == .microphone
                 )
                 channels[.me] = pipeline
-                try startMicrophoneCapture(pipeline: pipeline, format: inputFormat)
+
+                if source.labelsSpeakers {
+                    let chunkRecorder = try LiveWhisperChunkRecorder(
+                        sessionID: session.id,
+                        chunkDurationSeconds: Self.liveWhisperChunkDurationSeconds
+                    ) { [weak self] message in
+                        DispatchQueue.main.async {
+                            self?.whisperStatus = message
+                        }
+                    }
+
+                    liveWhisperChunkRecorder = chunkRecorder
+                    startLiveWhisperLoop(
+                        sessionID: session.id,
+                        chunkRecorder: chunkRecorder,
+                        speaker: .me,
+                        language: selectedLanguage,
+                        vocabulary: vocabularyTerms
+                    )
+                }
+
+                try startMicrophoneCapture(
+                    pipeline: pipeline,
+                    format: inputFormat,
+                    liveWhisperChunkRecorder: liveWhisperChunkRecorder
+                )
             }
 
             isStarting = false
             isListening = true
             statusText = source.listeningStatus
         } catch {
+            Diagnostics.event("session.start.failed", "session=\(session.id) \(Diagnostics.error(error))")
             let failedSessionID = session.id
             stopCurrentRecognition(finalizeSession: false)
             discardSession(withID: failedSessionID)
@@ -286,28 +436,28 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         speaker: TranscriptSpeaker,
         locale: Locale,
         audioURL: URL,
-        format: AVAudioFormat?
+        format: AVAudioFormat?,
+        transcribesLive: Bool
     ) throws -> ChannelPipeline {
-        guard let recognizer = SFSpeechRecognizer(locale: locale) else {
-            throw NSError(
-                domain: "CallListener",
-                code: 2,
-                userInfo: [NSLocalizedDescriptionKey: "Этот язык не поддерживается"]
-            )
+        let recognizer: SFSpeechRecognizer?
+        let request: SFSpeechAudioBufferRecognitionRequest?
+
+        if transcribesLive {
+            guard let liveRecognizer = SFSpeechRecognizer(locale: locale) else {
+                throw NSError(
+                    domain: "CallListener",
+                    code: 2,
+                    userInfo: [NSLocalizedDescriptionKey: "Этот язык не поддерживается"]
+                )
+            }
+
+            liveRecognizer.delegate = self
+            recognizer = liveRecognizer
+            request = makeRecognitionRequest()
+        } else {
+            recognizer = nil
+            request = nil
         }
-
-        recognizer.delegate = self
-
-        let request = SFSpeechAudioBufferRecognitionRequest()
-        request.shouldReportPartialResults = true
-        request.taskHint = .dictation
-        // Names, jargon and project titles are where the recognizer slips most.
-        request.contextualStrings = vocabularyTerms
-
-        if #available(macOS 13.0, *) {
-            request.addsPunctuation = true
-        }
-
         let recorder = try AudioSessionRecorder(url: audioURL, format: format) { [weak self] message in
             DispatchQueue.main.async {
                 self?.statusText = message
@@ -320,6 +470,35 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             request: request,
             recorder: recorder
         )
+
+        startRecognitionTask(for: pipeline)
+
+        return pipeline
+    }
+
+    private func makeRecognitionRequest() -> SFSpeechAudioBufferRecognitionRequest {
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        request.taskHint = .dictation
+        // Names, jargon and project titles are where the recognizer slips most.
+        request.contextualStrings = vocabularyTerms
+
+        if #available(macOS 13.0, *) {
+            request.addsPunctuation = true
+        }
+
+        return request
+    }
+
+    private func startRecognitionTask(for pipeline: ChannelPipeline) {
+        guard let recognizer = pipeline.recognizer,
+              let request = pipeline.request else {
+            return
+        }
+
+        let speaker = pipeline.speaker
+        let diagnosticSession = activeSessionID?.uuidString ?? "none"
+        Diagnostics.event("recognition.start", "session=\(diagnosticSession) speaker=\(speaker.rawValue) locale=\(recognizer.locale.identifier) available=\(recognizer.isAvailable) on_device_supported=\(recognizer.supportsOnDeviceRecognition) on_device_required=\(request.requiresOnDeviceRecognition)")
 
         pipeline.task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             guard let self else { return }
@@ -335,18 +514,24 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
                 let formatted = result.bestTranscription.formattedString
 
                 DispatchQueue.main.async {
-                    self.updateChannel(speaker: speaker, rawSegments: rawSegments, formatted: formatted)
+                    self.updateChannel(
+                        speaker: speaker,
+                        rawSegments: rawSegments,
+                        formatted: formatted
+                    )
                 }
             }
 
             if error != nil || result?.isFinal == true {
+                Diagnostics.event("recognition.finished", "session=\(diagnosticSession) speaker=\(speaker.rawValue) final=\(result?.isFinal ?? false) error=\(error.map { Diagnostics.error($0) } ?? "none")")
                 DispatchQueue.main.async {
-                    self.channelDidFinish(speaker: speaker, error: error)
+                    self.channelDidFinish(
+                        speaker: speaker,
+                        error: error
+                    )
                 }
             }
         }
-
-        return pipeline
     }
 
     @MainActor
@@ -355,8 +540,12 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         rawSegments: [RecognizedWord],
         formatted: String
     ) {
-        guard let pipeline = channels[speaker] else { return }
+        guard let pipeline = channels[speaker] else {
+            return
+        }
 
+        lastRecognitionUpdate[speaker] = Date()
+        Diagnostics.event("recognition.result", "session=\(activeSessionID?.uuidString ?? "none") speaker=\(speaker.rawValue) words=\(rawSegments.count) chars=\(formatted.count)", throttleKey: "recognition.\(speaker.rawValue)")
         pipeline.segments = TranscriptSegment.utterances(from: rawSegments, speaker: speaker)
         pipeline.formattedString = formatted
 
@@ -366,14 +555,42 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     /// One channel failing must not discard the other channel's transcript, so the
     /// session is only finalized once every channel has stopped.
     @MainActor
-    private func channelDidFinish(speaker: TranscriptSpeaker, error: Error?) {
-        guard let pipeline = channels[speaker] else { return }
+    private func channelDidFinish(
+        speaker: TranscriptSpeaker,
+        error: Error?
+    ) {
+        guard let pipeline = channels[speaker] else {
+            return
+        }
+
+        if selectedAudioSource.labelsSpeakers {
+            guard pipeline.stopRecognition() else { return }
+            updateActiveTranscript()
+
+            if let error {
+                statusText = "\(speaker.title): live остановлен, запись продолжается (\(error.localizedDescription))"
+            }
+
+            return
+        }
+
+        if !pipeline.segments.isEmpty {
+            completedChannelSegments[speaker, default: []].append(contentsOf: pipeline.segments)
+        }
 
         channels[speaker] = nil
         pipeline.stop()
 
         // Stop feeding a dead pipeline.
         switch speaker {
+        case .mixed:
+            systemAudioCapture?.stop()
+            systemAudioCapture = nil
+
+            if audioEngine.isRunning {
+                audioEngine.stop()
+                audioEngine.inputNode.removeTap(onBus: 0)
+            }
         case .me:
             if audioEngine.isRunning {
                 audioEngine.stop()
@@ -388,6 +605,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             if error != nil {
                 statusText = "\(speaker.title): канал остановлен, продолжаю"
             }
+            updateActiveTranscript()
             return
         }
 
@@ -447,6 +665,87 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     @MainActor
     func refreshWhisperAvailability() {
         isWhisperConfigured = WhisperTranscriber.isConfigured
+    }
+
+    @MainActor
+    private func startLiveWhisperLoop(
+        sessionID: RecordingSession.ID,
+        chunkRecorder: LiveWhisperChunkRecorder,
+        speaker: TranscriptSpeaker,
+        language: SpeechLanguage,
+        vocabulary: [String]
+    ) {
+        liveWhisperTask?.cancel()
+        liveWhisperSegments[speaker] = []
+
+        Diagnostics.event("whisper.live.start", "session=\(sessionID) configured=\(isWhisperConfigured) chunk_s=\(Self.liveWhisperChunkDurationSeconds)")
+        guard isWhisperConfigured else {
+            whisperStatus = "Whisper не настроен: свой голос online не подтягиваю"
+            return
+        }
+
+        whisperStatus = "Я: online с задержкой через Whisper"
+
+        liveWhisperTask = Task.detached(priority: .utility) { [weak self] in
+            while !Task.isCancelled {
+                let chunks = chunkRecorder.drainCompletedChunks()
+
+                guard !chunks.isEmpty else {
+                    try? await Task.sleep(nanoseconds: Self.liveWhisperPollIntervalNanoseconds)
+                    continue
+                }
+
+                if !chunks.isEmpty { Diagnostics.event("whisper.live.batch", "session=\(sessionID) queued_chunks=\(chunks.count)") }
+                for chunk in chunks {
+                    let chunkStarted = ProcessInfo.processInfo.systemUptime
+                    Diagnostics.event("whisper.live.chunk.start", "session=\(sessionID) offset_s=\(chunk.startSeconds)")
+                    defer { try? FileManager.default.removeItem(at: chunk.url) }
+
+                    do {
+                        let segments = try WhisperTranscriber.transcribe(
+                            inputs: [WhisperTranscriber.Input(audioURL: chunk.url, speaker: speaker)],
+                            language: language,
+                            vocabulary: vocabulary,
+                            threadCount: 2
+                        ) { _ in }
+                            .map { $0.offset(by: chunk.startSeconds) }
+
+                        Diagnostics.event("whisper.live.chunk.done", "session=\(sessionID) offset_s=\(chunk.startSeconds) elapsed_s=\(ProcessInfo.processInfo.systemUptime - chunkStarted) segments=\(segments.count)")
+                        guard !Task.isCancelled else { break }
+
+                        await MainActor.run { [weak self] in
+                            guard let self,
+                                  self.activeSessionID == sessionID else {
+                                return
+                            }
+
+                            self.liveWhisperSegments[speaker, default: []].append(contentsOf: segments)
+                            self.liveWhisperSegments[speaker]?.sort { $0.startSeconds < $1.startSeconds }
+                            self.whisperStatus = "Я: online обновлено"
+                            self.updateActiveTranscript()
+                        }
+                    } catch {
+                        let kind: String
+                        if case WhisperError.emptyResult = error { kind = "empty" } else { kind = Diagnostics.error(error) }
+                        Diagnostics.event("whisper.live.chunk.failed", "session=\(sessionID) offset_s=\(chunk.startSeconds) elapsed_s=\(ProcessInfo.processInfo.systemUptime - chunkStarted) reason=\(kind)")
+                        guard !Task.isCancelled else { break }
+
+                        if case WhisperError.emptyResult = error {
+                            continue
+                        }
+
+                        await MainActor.run { [weak self] in
+                            guard let self,
+                                  self.activeSessionID == sessionID else {
+                                return
+                            }
+
+                            self.whisperStatus = "Я online: \(error.localizedDescription)"
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Re-runs the finished recording through whisper.cpp. The live Apple Speech pass
@@ -578,11 +877,16 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         do {
-            if playbackSessionID != selectedSession.id {
-                try loadPlayer(for: selectedSession)
+            if !playbackMatchesSelectedAudio {
+                try loadPlayer(for: selectedSession, mode: effectivePlaybackAudioMode)
             }
 
-            audioPlayer?.play()
+            if loadedPlaybackAudioMode == .mixed {
+                playMixedAudio()
+            } else {
+                audioPlayer?.play()
+            }
+
             isPlaying = true
             startPlaybackTimer()
         } catch {
@@ -593,7 +897,15 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
     @MainActor
     func pausePlayback() {
-        audioPlayer?.pause()
+        if loadedPlaybackAudioMode == .mixed {
+            updatePlaybackTime()
+            mixedPlaybackOffset = playbackCurrentTime
+            mixedPlaybackStartedAt = nil
+            mixedPlaybackNodes.forEach { $0.pause() }
+        } else {
+            audioPlayer?.pause()
+        }
+
         isPlaying = false
         stopPlaybackTimer()
         updatePlaybackTime()
@@ -607,8 +919,8 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         do {
-            if playbackSessionID != selectedSession.id {
-                try loadPlayer(for: selectedSession)
+            if !playbackMatchesSelectedAudio {
+                try loadPlayer(for: selectedSession, mode: effectivePlaybackAudioMode)
             }
         } catch {
             statusText = "Не удалось открыть запись"
@@ -616,8 +928,13 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
 
-        guard let audioPlayer else { return }
+        if loadedPlaybackAudioMode == .mixed {
+            seekMixedPlayback(to: time, resume: isPlaying)
+            updatePlaybackTime()
+            return
+        }
 
+        guard let audioPlayer else { return }
         audioPlayer.currentTime = min(max(0, time), audioPlayer.duration)
         updatePlaybackTime()
     }
@@ -657,17 +974,24 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         store.audioURL(for: session)
     }
 
-    private func startMicrophoneCapture(pipeline: ChannelPipeline, format: AVAudioFormat) throws {
+    private func startMicrophoneCapture(
+        pipeline: ChannelPipeline,
+        format: AVAudioFormat,
+        liveWhisperChunkRecorder: LiveWhisperChunkRecorder? = nil
+    ) throws {
         let inputNode = audioEngine.inputNode
+        Diagnostics.event("capture.mic.start", "format=\(format.sampleRate)Hz/\(format.channelCount)ch \(Diagnostics.audioRoute())")
 
         inputNode.removeTap(onBus: 0)
         inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
-            pipeline.request.append(buffer)
+            pipeline.appendSpeechBuffer(buffer)
             pipeline.recorder.append(buffer)
+            liveWhisperChunkRecorder?.append(buffer)
         }
 
         audioEngine.prepare()
         try audioEngine.start()
+        Diagnostics.event("capture.mic.started", "running=\(audioEngine.isRunning)")
     }
 
     private func startSystemAudioCapture(pipeline: ChannelPipeline) async throws {
@@ -680,7 +1004,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         let capture = SystemAudioCapture { buffer in
-            pipeline.request.append(buffer)
+            pipeline.appendSpeechBuffer(buffer)
         } appendRecordingBuffer: { buffer in
             pipeline.recorder.append(buffer)
         } reportError: { [weak self] message in
@@ -738,8 +1062,10 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             return
         }
 
-        let allSegments = channels.values
-            .flatMap { $0.segments }
+        let activeSegments = channels.values.flatMap { $0.segments }
+        let completedSegments = completedChannelSegments.values.flatMap { $0 }
+        let whisperSegments = liveWhisperSegments.values.flatMap { $0 }
+        let allSegments = (activeSegments + completedSegments + whisperSegments)
             .sorted { $0.startSeconds < $1.startSeconds }
 
         sessions[index].segments = allSegments
@@ -748,7 +1074,8 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             sessions[index].transcript = allSegments.mergedTranscript()
         } else {
             // Single channel: the recognizer's own formatting beats re-joining words.
-            sessions[index].transcript = channels.values.first?.formattedString ?? ""
+            sessions[index].transcript = channels.values.first?.formattedString
+                ?? allSegments.map(\.text).joined(separator: " ")
         }
 
         sessions[index].updatedAt = Date()
@@ -771,6 +1098,8 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         let session = sessions.remove(at: index)
         store.deleteAudio(for: session)
         store.deleteTranscriptFiles(for: session)
+        completedChannelSegments.removeAll()
+        liveWhisperSegments.removeAll()
 
         if selectedSessionID == id {
             selectedSessionID = sessions.first?.id
@@ -852,25 +1181,46 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     @MainActor
-    private func loadPlayer(for session: RecordingSession) throws {
+    private func loadPlayer(
+        for session: RecordingSession,
+        mode: PlaybackAudioMode
+    ) throws {
         stopPlayback(resetPosition: true)
 
-        let player = try AVAudioPlayer(contentsOf: store.audioURL(for: session))
-        player.delegate = self
-        player.prepareToPlay()
+        switch mode {
+        case .primary:
+            let player = try AVAudioPlayer(contentsOf: store.audioURL(for: session))
+            player.delegate = self
+            player.prepareToPlay()
 
-        audioPlayer = player
+            audioPlayer = player
+            playbackDuration = player.duration
+        case .mixed:
+            try loadMixedPlayer(for: session)
+        }
+
+        loadedPlaybackAudioMode = mode
         playbackSessionID = session.id
         playbackCurrentTime = 0
-        playbackDuration = player.duration
     }
 
     @MainActor
     private func stopPlayback(resetPosition: Bool) {
         audioPlayer?.stop()
         audioPlayer = nil
+
+        mixedPlaybackNodes.forEach { $0.stop() }
+        mixedPlaybackEngine?.stop()
+        mixedPlaybackEngine?.reset()
+        mixedPlaybackEngine = nil
+        mixedPlaybackNodes = []
+        mixedPlaybackFiles = []
+        mixedPlaybackStartedAt = nil
+        mixedPlaybackOffset = 0
+
         isPlaying = false
         playbackSessionID = nil
+        loadedPlaybackAudioMode = nil
         playbackDuration = 0
         if resetPosition {
             playbackCurrentTime = 0
@@ -897,6 +1247,27 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
     @MainActor
     private func updatePlaybackTime() {
+        if loadedPlaybackAudioMode == .mixed {
+            if isPlaying, let mixedPlaybackStartedAt {
+                playbackCurrentTime = min(
+                    playbackDuration,
+                    mixedPlaybackOffset + Date().timeIntervalSince(mixedPlaybackStartedAt)
+                )
+            } else {
+                playbackCurrentTime = min(playbackDuration, mixedPlaybackOffset)
+            }
+
+            if isPlaying, playbackCurrentTime >= playbackDuration {
+                mixedPlaybackNodes.forEach { $0.stop() }
+                mixedPlaybackEngine?.stop()
+                mixedPlaybackStartedAt = nil
+                mixedPlaybackOffset = playbackDuration
+                isPlaying = false
+                stopPlaybackTimer()
+            }
+            return
+        }
+
         guard let audioPlayer else {
             playbackCurrentTime = 0
             playbackDuration = 0
@@ -909,8 +1280,114 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     }
 
     @MainActor
+    private func loadMixedPlayer(for session: RecordingSession) throws {
+        guard let micURL = store.micAudioURL(for: session) else {
+            throw NSError(
+                domain: "CallListener",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "Нет файла микрофона"]
+            )
+        }
+
+        let primaryFile = try AVAudioFile(forReading: store.audioURL(for: session))
+        let micFile = try AVAudioFile(forReading: micURL)
+        let engine = AVAudioEngine()
+        let primaryNode = AVAudioPlayerNode()
+        let micNode = AVAudioPlayerNode()
+
+        engine.attach(primaryNode)
+        engine.attach(micNode)
+        engine.connect(primaryNode, to: engine.mainMixerNode, format: primaryFile.processingFormat)
+        engine.connect(micNode, to: engine.mainMixerNode, format: micFile.processingFormat)
+        engine.prepare()
+
+        mixedPlaybackEngine = engine
+        mixedPlaybackNodes = [primaryNode, micNode]
+        mixedPlaybackFiles = [primaryFile, micFile]
+        mixedPlaybackOffset = 0
+        mixedPlaybackStartedAt = nil
+        playbackDuration = max(duration(of: primaryFile), duration(of: micFile))
+
+        scheduleMixedPlayback(from: 0)
+    }
+
+    @MainActor
+    private func playMixedAudio() {
+        guard let engine = mixedPlaybackEngine else { return }
+
+        do {
+            if !engine.isRunning {
+                try engine.start()
+            }
+
+            mixedPlaybackNodes.forEach { node in
+                if !node.isPlaying {
+                    node.play()
+                }
+            }
+            mixedPlaybackStartedAt = Date()
+        } catch {
+            statusText = "Не удалось воспроизвести совмещенную запись"
+            stopPlayback(resetPosition: true)
+        }
+    }
+
+    @MainActor
+    private func seekMixedPlayback(to time: TimeInterval, resume: Bool) {
+        let clampedTime = min(max(0, time), playbackDuration)
+        mixedPlaybackNodes.forEach { $0.stop() }
+        mixedPlaybackOffset = clampedTime
+        mixedPlaybackStartedAt = nil
+
+        scheduleMixedPlayback(from: clampedTime)
+
+        if resume {
+            playMixedAudio()
+        }
+    }
+
+    @MainActor
+    private func scheduleMixedPlayback(from time: TimeInterval) {
+        for (node, file) in zip(mixedPlaybackNodes, mixedPlaybackFiles) {
+            let sampleRate = file.processingFormat.sampleRate
+            let startFrame = AVAudioFramePosition(time * sampleRate)
+            guard startFrame < file.length else { continue }
+
+            let frameCount = AVAudioFrameCount(file.length - startFrame)
+            node.scheduleSegment(
+                file,
+                startingFrame: startFrame,
+                frameCount: frameCount,
+                at: nil
+            )
+        }
+    }
+
+    private func audioDuration(at url: URL) -> TimeInterval {
+        guard let file = try? AVAudioFile(forReading: url) else { return 0 }
+        return duration(of: file)
+    }
+
+    private func duration(of file: AVAudioFile) -> TimeInterval {
+        guard file.processingFormat.sampleRate > 0 else { return 0 }
+        return Double(file.length) / file.processingFormat.sampleRate
+    }
+
+    @MainActor
     private func stopCurrentRecognition(finalizeSession: Bool) {
         let hadActiveSession = activeSessionID != nil
+        if let id = activeSessionID { Diagnostics.event("session.stop", "session=\(id) finalize=\(finalizeSession)") }
+        diagnosticTimer?.invalidate()
+        diagnosticTimer = nil
+
+        if finalizeSession {
+            updateActiveTranscript()
+        }
+
+        liveWhisperTask?.cancel()
+        liveWhisperTask = nil
+        liveWhisperChunkRecorder?.stop()
+        liveWhisperChunkRecorder = nil
 
         systemAudioCapture?.stop()
         systemAudioCapture = nil
@@ -936,6 +1413,9 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         if finalizeSession && hadActiveSession {
             persistSessions()
         }
+
+        completedChannelSegments.removeAll()
+        liveWhisperSegments.removeAll()
     }
 
     private func requestSpeechAuthorizationIfNeeded() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -967,6 +1447,9 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             }
         }
     }
+
+    private static let liveWhisperChunkDurationSeconds: TimeInterval = 8
+    private static let liveWhisperPollIntervalNanoseconds: UInt64 = 1_000_000_000
 
     private static func defaultSessionTitle(for date: Date) -> String {
         let formatter = DateFormatter()
@@ -1026,29 +1509,56 @@ extension SpeechTranscriber: AVAudioPlayerDelegate {
 /// One capture channel: its own recorder, recognizer and running transcript.
 private final class ChannelPipeline {
     let speaker: TranscriptSpeaker
-    let recognizer: SFSpeechRecognizer
-    let request: SFSpeechAudioBufferRecognitionRequest
+    let recognizer: SFSpeechRecognizer?
+    let request: SFSpeechAudioBufferRecognitionRequest?
     let recorder: AudioSessionRecorder
+    private let speechLock = NSLock()
+    private var acceptsSpeechBuffers: Bool
     var task: SFSpeechRecognitionTask?
     var segments: [TranscriptSegment] = []
     var formattedString = ""
 
     init(
         speaker: TranscriptSpeaker,
-        recognizer: SFSpeechRecognizer,
-        request: SFSpeechAudioBufferRecognitionRequest,
+        recognizer: SFSpeechRecognizer?,
+        request: SFSpeechAudioBufferRecognitionRequest?,
         recorder: AudioSessionRecorder
     ) {
         self.speaker = speaker
         self.recognizer = recognizer
         self.request = request
         self.recorder = recorder
+        acceptsSpeechBuffers = request != nil
+    }
+
+    func appendSpeechBuffer(_ buffer: AVAudioPCMBuffer) {
+        speechLock.lock()
+        let request = acceptsSpeechBuffers ? self.request : nil
+        speechLock.unlock()
+
+        request?.append(buffer)
+    }
+
+    @discardableResult
+    func stopRecognition() -> Bool {
+        speechLock.lock()
+        let wasAcceptingSpeechBuffers = acceptsSpeechBuffers
+        let request = acceptsSpeechBuffers ? self.request : nil
+        acceptsSpeechBuffers = false
+        speechLock.unlock()
+
+        guard wasAcceptingSpeechBuffers || task != nil else {
+            return false
+        }
+
+        request?.endAudio()
+        task?.cancel()
+        task = nil
+        return true
     }
 
     func stop() {
-        request.endAudio()
-        task?.cancel()
-        task = nil
+        stopRecognition()
         recorder.stop()
     }
 }
