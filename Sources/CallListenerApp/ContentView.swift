@@ -10,6 +10,10 @@ struct ContentView: View {
 
             Divider()
 
+            AudioInputsBar()
+
+            Divider()
+
             HStack(spacing: 0) {
                 sessionsSidebar
 
@@ -19,6 +23,9 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .onChange(of: transcriber.selectedAudioSource) { _ in
+            transcriber.refreshPermissionStatus()
+        }
     }
 
     private var header: some View {
@@ -26,10 +33,12 @@ struct ContentView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text("СОЗВОН")
                     .font(.system(size: 22, weight: .semibold))
+                    .fixedSize()
                 Text(transcriber.statusText)
                     .font(.system(size: 13))
                     .foregroundStyle(transcriber.statusColor)
                     .lineLimit(1)
+                    .help(transcriber.statusText)
             }
 
             Spacer()
@@ -40,7 +49,8 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.segmented)
-            .frame(width: 232)
+            .labelsHidden()
+            .frame(width: 220)
             .disabled(transcriber.isActive)
 
             Picker("Язык", selection: $transcriber.selectedLanguage) {
@@ -49,7 +59,8 @@ struct ContentView: View {
                 }
             }
             .pickerStyle(.menu)
-            .frame(width: 168)
+            .labelsHidden()
+            .frame(width: 114)
             .disabled(transcriber.isActive)
 
             Button {
@@ -107,7 +118,7 @@ struct ContentView: View {
                 .listStyle(.sidebar)
             }
         }
-        .frame(width: 292)
+        .frame(width: 264)
     }
 
     private var detailPane: some View {
@@ -312,7 +323,7 @@ struct ContentView: View {
             )
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 12))
-            .frame(minWidth: 180)
+            .frame(minWidth: 100)
             .help("Подсказки распознавалке: имена коллег, жаргон, названия. Применяются к новым сеансам и к Whisper.")
 
             Divider()

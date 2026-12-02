@@ -10,7 +10,7 @@ struct CallListenerApp: App {
                 .environmentObject(transcriber)
                 .frame(minWidth: 720, minHeight: 520)
                 .task {
-                    await transcriber.refreshPermissionStatus()
+                    transcriber.refreshPermissionStatus()
                     transcriber.refreshWhisperAvailability()
                 }
         }

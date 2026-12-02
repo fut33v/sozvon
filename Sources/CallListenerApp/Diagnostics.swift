@@ -83,6 +83,11 @@ enum Diagnostics {
     }
 }
 
+enum AudioInputLevel: Equatable {
+    case off, ready, connecting, noData, silence, unknown, unavailable
+    case signal(Double)
+}
+
 /// One monitor per captured channel. Its timer also reports when callbacks stop entirely.
 /// Only counters/levels cross the callback boundary; audio buffers are never retained.
 final class AudioHealthMonitor {
@@ -92,6 +97,8 @@ final class AudioHealthMonitor {
     private let started = ProcessInfo.processInfo.systemUptime
     private var lastBuffer: TimeInterval?
     private var lastSignal: TimeInterval?
+    private var meterPeak: Float = 0
+    private var meterSupported = true
     private var buffers = 0
     private var seconds: Double = 0
     private var peak: Float = 0
@@ -140,9 +147,23 @@ final class AudioHealthMonitor {
         peak = max(peak, maximum)
         nonzero = nonzero || hasNonzero
         levelSupported = levelSupported && supported
+        let elapsed = now - (lastBuffer ?? now)
+        meterPeak = max(maximum, meterPeak * Float(exp(-8 * elapsed)))
+        meterSupported = supported
         lastBuffer = now
         if maximum > 0.00005 { lastSignal = now }
         format = "\(Int(buffer.format.sampleRate))Hz/\(buffer.format.channelCount)ch/\(buffer.format.commonFormat.rawValue)"
+    }
+
+    func inputLevel(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> AudioInputLevel {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !stopped, let lastBuffer, now - lastBuffer < 1 else { return .noData }
+        guard meterSupported else { return .unknown }
+
+        let amplitude = Double(meterPeak) * exp(-8 * max(0, now - lastBuffer))
+        guard amplitude > 0.001 else { return .silence }
+        return .signal(min(1, (20 * log10(amplitude) + 60) / 60))
     }
 
     func wrote(_ buffer: AVAudioPCMBuffer) {

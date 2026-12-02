@@ -47,6 +47,8 @@ final class AudioSessionRecorder {
         }
     }
 
+    var inputLevel: AudioInputLevel { health.inputLevel() }
+
     func stop() {
         queue.sync {
             // Without this flag a late buffer would recreate the file and wipe the take.

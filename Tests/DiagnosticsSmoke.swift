@@ -13,25 +13,34 @@ struct DiagnosticsSmoke {
         let samples = buffer.floatChannelData![0]
         for index in 0..<3200 { samples[index] = 0 }
         let monitor = AudioHealthMonitor(context: "test=states", interval: 0.05)
+        precondition(monitor.inputLevel() == .noData)
         // Prove the watchdog runs without audio callbacks.
         Thread.sleep(forTimeInterval: 0.12)
         monitor.observe(buffer)
+        precondition(monitor.inputLevel() == .silence)
         monitor.report()
         // Sound only in the second interleaved channel must still be detected.
         samples[1] = 0.5
         monitor.observe(buffer)
+        guard case .signal(let level) = monitor.inputLevel(), level > 0.8, level <= 1 else {
+            preconditionFailure("meter must detect a signal in the second channel")
+        }
         monitor.wrote(buffer)
         monitor.report()
+        precondition(monitor.inputLevel(now: ProcessInfo.processInfo.systemUptime + 1) == .noData)
         samples[1] = 0.000001
         monitor.observe(buffer)
         monitor.report()
         monitor.stop()
+        precondition(monitor.inputLevel() == .noData)
         let unsupportedFormat = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: false)!
         let unsupported = AVAudioPCMBuffer(pcmFormat: unsupportedFormat, frameCapacity: 16)!
         unsupported.frameLength = 16
         let unknownMonitor = AudioHealthMonitor(context: "test=unsupported", interval: 100)
         unknownMonitor.observe(unsupported)
+        precondition(unknownMonitor.inputLevel() == .unknown)
         unknownMonitor.stop()
+        Diagnostics.flush()
 
         let recordingURL = Diagnostics.directory.appendingPathComponent("test-recording.caf")
         let recordingFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 2, interleaved: false)!
@@ -42,7 +51,12 @@ struct DiagnosticsSmoke {
         }
         recordingBuffer.floatChannelData![1][0] = 0.5
         let recorder = try AudioSessionRecorder(url: recordingURL, format: recordingFormat) { _ in preconditionFailure("write failed") }
+        let otherChannelURL = Diagnostics.directory.appendingPathComponent("other-channel.caf")
+        let otherChannel = try AudioSessionRecorder(url: otherChannelURL) { _ in preconditionFailure("write failed") }
         recorder.append(recordingBuffer)
+        guard case .signal = recorder.inputLevel else { preconditionFailure("recorded signal must reach the meter") }
+        precondition(otherChannel.inputLevel == .noData, "a signal must affect only its own channel")
+        otherChannel.stop()
         recorder.stop()
         let recorded = try AVAudioFile(forReading: recordingURL)
         precondition(recorded.length == 1600, "instrumentation must preserve audio frames")
