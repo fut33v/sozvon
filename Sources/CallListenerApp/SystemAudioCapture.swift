@@ -31,10 +31,11 @@ final class SystemAudioCapture: NSObject {
     private static let captureChannelCount = 2
 
     private let outputQueue = DispatchQueue(label: "local.call-listener.system-audio")
-    private let appendSpeechBuffer: (AVAudioPCMBuffer) -> Void
-    private let appendRecordingBuffer: (AVAudioPCMBuffer) -> Void
+    private let appendSpeechBuffer: ((AVAudioPCMBuffer) -> Void)?
+    private let appendAudioBuffer: (AVAudioPCMBuffer) -> Void
     private let reportError: (String) -> Void
     private var stream: SCStream?
+    private var starting: Task<Void, Error>?
     private var audioConverter: AVAudioConverter?
     private let targetFormat = SystemAudioCapture.speechFormat
     private var trailingSilentSpeechBuffersRemaining = 0
@@ -43,16 +44,25 @@ final class SystemAudioCapture: NSObject {
     private var lastDiagnosticTime: TimeInterval = 0
 
     init(
-        appendSpeechBuffer: @escaping (AVAudioPCMBuffer) -> Void,
-        appendRecordingBuffer: @escaping (AVAudioPCMBuffer) -> Void,
-        reportError: @escaping (String) -> Void
+        appendSpeechBuffer: ((AVAudioPCMBuffer) -> Void)? = nil,
+        appendAudioBuffer: @escaping (AVAudioPCMBuffer) -> Void,
+        reportError: @escaping (String) -> Void = { _ in }
     ) {
         self.appendSpeechBuffer = appendSpeechBuffer
-        self.appendRecordingBuffer = appendRecordingBuffer
+        self.appendAudioBuffer = appendAudioBuffer
         self.reportError = reportError
     }
 
+    @MainActor
     func start() async throws {
+        let task = Task { try await startStream() }
+        starting = task
+        defer { starting = nil }
+        try await task.value
+    }
+
+    @MainActor
+    private func startStream() async throws {
         Diagnostics.event("capture.system.start", Diagnostics.audioRoute())
         let content = try await SCShareableContent.current
 
@@ -97,13 +107,18 @@ final class SystemAudioCapture: NSObject {
         }
     }
 
-    func stop() {
+    @MainActor
+    func stop() async {
+        _ = try? await starting?.value
         guard let stream else { return }
         self.stream = nil
 
         Diagnostics.event("capture.system.stop.requested")
-        stream.stopCapture { error in
-            Diagnostics.event("capture.system.stopped", error.map { Diagnostics.error($0) } ?? "ok")
+        do {
+            try await stream.stopCapture()
+            Diagnostics.event("capture.system.stopped", "ok")
+        } catch {
+            Diagnostics.event("capture.system.stopped", Diagnostics.error(error))
         }
     }
 
@@ -113,9 +128,10 @@ final class SystemAudioCapture: NSObject {
         do {
             let sourceBuffer = try makeSourceBuffer(from: sampleBuffer)
             if sourceBuffer.frameLength > 0 {
-                appendRecordingBuffer(sourceBuffer)
+                appendAudioBuffer(sourceBuffer)
             }
 
+            guard let appendSpeechBuffer else { return }
             let speechBuffer = try makeSpeechBuffer(from: sourceBuffer)
             if speechBuffer.frameLength > 0, shouldAppendSpeechBuffer(speechBuffer) {
                 appendSpeechBuffer(speechBuffer)

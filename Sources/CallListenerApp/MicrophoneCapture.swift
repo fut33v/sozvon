@@ -77,13 +77,24 @@ final class MicrophoneCapture: NSObject, AVCaptureAudioDataOutputSampleBufferDel
         }
     }
 
-    func stop() {
-        sessionQueue.async { [self] in
-            output.setSampleBufferDelegate(nil, queue: nil)
-            if session.isRunning {
-                session.stopRunning()
-                Diagnostics.event("capture.mic.stopped", "device=\(device.audioDeviceID)")
+    func stop() async {
+        await withCheckedContinuation { continuation in
+            sessionQueue.async { [self] in
+                output.setSampleBufferDelegate(nil, queue: nil)
+                if session.isRunning {
+                    session.stopRunning()
+                    Diagnostics.event("capture.mic.stopped", "device=\(device.audioDeviceID)")
+                }
+                continuation.resume()
             }
+        }
+    }
+
+    static func requestAccess() async -> Bool {
+        switch AVCaptureDevice.authorizationStatus(for: .audio) {
+        case .authorized: return true
+        case .notDetermined: return await AVCaptureDevice.requestAccess(for: .audio)
+        default: return false
         }
     }
 

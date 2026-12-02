@@ -28,6 +28,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     @Published private(set) var canStart = false
     @Published private(set) var isListening = false
     @Published private(set) var isStarting = false
+    @Published private(set) var isPreviewVisible = false
     @Published private(set) var copyButtonTitle = "Скопировать"
     @Published private(set) var playbackSessionID: RecordingSession.ID?
     @Published var selectedPlaybackAudioMode: PlaybackAudioMode = .primary {
@@ -51,6 +52,9 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     private let store = RecordingStore()
     private var microphoneDevices: MicrophoneDevices?
     private var microphoneCapture: MicrophoneCapture?
+    private let microphonePreview = AudioPreviewChannel()
+    private let callPreview = AudioPreviewChannel()
+    private var captureCleanup: Task<Void, Never>?
     private var startupID: UUID?
     private var channels: [TranscriptSpeaker: ChannelPipeline] = [:]
     private var completedChannelSegments: [TranscriptSpeaker: [TranscriptSegment]] = [:]
@@ -140,13 +144,31 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
     var activeMicrophone: MicrophoneDevice? { microphoneCapture?.device }
 
+    @MainActor
+    func setPreviewVisible(_ visible: Bool) {
+        guard isPreviewVisible != visible else { return }
+        isPreviewVisible = visible
+        refreshAudioPreview()
+    }
+
+    @MainActor
+    func refreshAudioPreview() {
+        let enabled = isPreviewVisible && !isActive
+        let device = selectedMicrophone
+        microphonePreview.configure(
+            source: enabled ? device.map(AudioPreviewSource.microphone) : nil,
+            offLevel: enabled ? .unavailable : .off,
+            after: captureCleanup
+        )
+        callPreview.configure(source: enabled ? .systemAudio : nil, after: captureCleanup)
+    }
+
+    @MainActor
     func inputLevel(for speaker: TranscriptSpeaker) -> AudioInputLevel {
         let isMicrophone = speaker == .me
+        guard isActive else { return isMicrophone ? microphonePreview.level : callPreview.level }
         let enabled = isMicrophone ? selectedAudioSource.capturesMicrophone : selectedAudioSource.capturesSystemAudio
         guard enabled else { return .off }
-        guard isActive else {
-            return isMicrophone && selectedMicrophone == nil ? .unavailable : .ready
-        }
         let level = channels[speaker]?.recorder.inputLevel ?? .noData
         return isStarting && level == .noData ? .connecting : level
     }
@@ -318,7 +340,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     private func requestPermissions(source: AudioSource, startupID: UUID) async -> Bool {
         let speechStatus = await requestSpeechAuthorizationIfNeeded()
         guard self.startupID == startupID else { return false }
-        let microphoneAllowed = source.capturesMicrophone ? await requestMicrophoneAuthorizationIfNeeded() : true
+        let microphoneAllowed = source.capturesMicrophone ? await MicrophoneCapture.requestAccess() : true
         guard self.startupID == startupID else { return false }
 
         switch (speechStatus, microphoneAllowed) {
@@ -369,9 +391,16 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             if startupID == attempt {
                 startupID = nil
                 isStarting = false
+                refreshAudioPreview()
             }
         }
 
+        let micStop = microphonePreview.configure(source: nil)
+        let callStop = callPreview.configure(source: nil)
+        await micStop?.value
+        await callStop?.value
+        await captureCleanup?.value
+        guard startupID == attempt else { return }
         guard await requestPermissions(source: source, startupID: attempt) else { return }
         stopPlayback(resetPosition: true)
         statusText = source.connectingStatus
@@ -619,15 +648,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
         channels[speaker] = nil
         pipeline.stop()
-
-        if speaker != .me {
-            systemAudioCapture?.stop()
-            systemAudioCapture = nil
-        }
-        if speaker != .them {
-            microphoneCapture?.stop()
-            microphoneCapture = nil
-        }
 
         guard channels.isEmpty else {
             if error != nil {
@@ -1012,28 +1032,19 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             )
         }
 
-        let capture = SystemAudioCapture { buffer in
+        let capture = SystemAudioCapture(appendSpeechBuffer: { buffer in
             pipeline.appendSpeechBuffer(buffer)
-        } appendRecordingBuffer: { buffer in
+        }, appendAudioBuffer: { buffer in
             pipeline.recorder.append(buffer)
-        } reportError: { [weak self] message in
+        }, reportError: { [weak self] message in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.statusText = message
             }
-        }
+        })
 
-        do {
-            try await capture.start()
-            if activeSessionID == sessionID {
-                systemAudioCapture = capture
-            } else {
-                capture.stop()
-            }
-        } catch {
-            capture.stop()
-            throw error
-        }
+        systemAudioCapture = capture
+        try await capture.start()
     }
 
     @MainActor
@@ -1408,11 +1419,18 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         liveWhisperChunkRecorder?.stop()
         liveWhisperChunkRecorder = nil
 
-        systemAudioCapture?.stop()
+        let systemCapture = systemAudioCapture
+        let micCapture = microphoneCapture
         systemAudioCapture = nil
-
-        microphoneCapture?.stop()
         microphoneCapture = nil
+        if micCapture != nil || systemCapture != nil {
+            let previous = captureCleanup
+            captureCleanup = Task {
+                await previous?.value
+                await micCapture?.stop()
+                await systemCapture?.stop()
+            }
+        }
 
         // Clear first: stopping a pipeline re-enters channelDidFinish.
         let activePipelines = channels
@@ -1434,6 +1452,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
         completedChannelSegments.removeAll()
         liveWhisperSegments.removeAll()
+        refreshAudioPreview()
     }
 
     private func requestSpeechAuthorizationIfNeeded() async -> SFSpeechRecognizerAuthorizationStatus {
@@ -1443,25 +1462,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         return await withCheckedContinuation { continuation in
             SFSpeechRecognizer.requestAuthorization { status in
                 continuation.resume(returning: status)
-            }
-        }
-    }
-
-    private func requestMicrophoneAuthorizationIfNeeded() async -> Bool {
-        switch AVCaptureDevice.authorizationStatus(for: .audio) {
-        case .authorized:
-            return true
-        case .denied, .restricted:
-            return false
-        case .notDetermined:
-            break
-        @unknown default:
-            return false
-        }
-
-        return await withCheckedContinuation { continuation in
-            AVCaptureDevice.requestAccess(for: .audio) { allowed in
-                continuation.resume(returning: allowed)
             }
         }
     }

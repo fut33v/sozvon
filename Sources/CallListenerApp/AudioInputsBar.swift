@@ -57,8 +57,8 @@ struct AudioInputsBar: View {
 
     @ViewBuilder
     private func meter(for speaker: TranscriptSpeaker, title: String) -> some View {
-        if transcriber.isActive {
-            TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+        if transcriber.isActive || transcriber.isPreviewVisible {
+            TimelineView(.periodic(from: .now, by: 0.05)) { _ in
                 AudioLevelMeter(title: title, level: transcriber.inputLevel(for: speaker))
             }
         } else {
@@ -74,31 +74,38 @@ private struct AudioLevelMeter: View {
     private var status: String {
         switch level {
         case .off: return "Выкл."
-        case .ready: return "Ожидает запуска"
         case .connecting: return "Подключаю…"
         case .noData: return "Нет данных"
         case .silence: return "Тишина"
         case .unknown: return "Уровень неизвестен"
         case .unavailable: return "Нет устройства"
+        case .permissionRequired: return "Нужен доступ"
+        case .captureUnavailable: return "Вход недоступен"
         case .signal: return "Есть сигнал"
         }
     }
 
-    private var fill: Double {
-        if case let .signal(fraction) = level { return fraction }
-        return 0
+    private let segmentCount = 16
+
+    private func color(for segment: Int) -> Color {
+        guard case let .signal(fraction) = level, Double(segment) < fraction * Double(segmentCount) else {
+            return .secondary.opacity(0.18)
+        }
+        switch segment {
+        case 15: return .red
+        case 12...14: return .orange
+        default: return .green
+        }
     }
 
     var body: some View {
         HStack(spacing: 10) {
-            GeometryReader { geometry in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.secondary.opacity(0.18))
-                    Capsule().fill(.green)
-                        .frame(width: geometry.size.width * fill)
+            HStack(spacing: 3) {
+                ForEach(0..<segmentCount, id: \.self) { segment in
+                    Capsule().fill(color(for: segment))
                 }
             }
-            .frame(height: 6)
+            .frame(height: 8)
             .accessibilityHidden(true)
 
             Text(status)

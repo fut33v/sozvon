@@ -14,6 +14,7 @@ struct DiagnosticsSmoke {
         for index in 0..<3200 { samples[index] = 0 }
         let monitor = AudioHealthMonitor(context: "test=states", interval: 0.05)
         precondition(monitor.inputLevel() == .noData)
+        let previewMeter = AudioHealthMonitor()
         // Prove the watchdog runs without audio callbacks.
         Thread.sleep(forTimeInterval: 0.12)
         monitor.observe(buffer)
@@ -25,6 +26,10 @@ struct DiagnosticsSmoke {
         guard case .signal(let level) = monitor.inputLevel(), level > 0.8, level <= 1 else {
             preconditionFailure("meter must detect a signal in the second channel")
         }
+        previewMeter.observe(buffer)
+        guard case .signal = previewMeter.inputLevel() else { preconditionFailure("preview must work without diagnostics") }
+        previewMeter.stop()
+        precondition(previewMeter.inputLevel() == .noData)
         monitor.wrote(buffer)
         monitor.report()
         precondition(monitor.inputLevel(now: ProcessInfo.processInfo.systemUptime + 1) == .noData)

@@ -84,7 +84,7 @@ enum Diagnostics {
 }
 
 enum AudioInputLevel: Equatable {
-    case off, ready, connecting, noData, silence, unknown, unavailable
+    case off, connecting, noData, silence, unknown, unavailable, permissionRequired, captureUnavailable
     case signal(Double)
 }
 
@@ -92,7 +92,7 @@ enum AudioInputLevel: Equatable {
 /// Only counters/levels cross the callback boundary; audio buffers are never retained.
 final class AudioHealthMonitor {
     private let lock = NSLock()
-    private let context: String
+    private let context: String?
     private var timer: DispatchSourceTimer?
     private let started = ProcessInfo.processInfo.systemUptime
     private var lastBuffer: TimeInterval?
@@ -109,8 +109,9 @@ final class AudioHealthMonitor {
     private var lastWrite: TimeInterval?
     private var stopped = false
 
-    init(context: String, interval: TimeInterval = 10) {
+    init(context: String? = nil, interval: TimeInterval = 10) {
         self.context = context
+        guard let context else { return }
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + interval, repeating: interval)
         timer.setEventHandler { [weak self] in self?.report() }
@@ -142,15 +143,16 @@ final class AudioHealthMonitor {
         lock.lock()
         defer { lock.unlock() }
         guard !stopped else { return }
+        let elapsed = now - (lastBuffer ?? now)
+        meterPeak = max(maximum, meterPeak * Float(exp(-8 * elapsed)))
+        meterSupported = supported
+        lastBuffer = now
+        guard context != nil else { return }
         buffers += 1
         if buffer.format.sampleRate > 0 { seconds += Double(buffer.frameLength) / buffer.format.sampleRate }
         peak = max(peak, maximum)
         nonzero = nonzero || hasNonzero
         levelSupported = levelSupported && supported
-        let elapsed = now - (lastBuffer ?? now)
-        meterPeak = max(maximum, meterPeak * Float(exp(-8 * elapsed)))
-        meterSupported = supported
-        lastBuffer = now
         if maximum > 0.00005 { lastSignal = now }
         format = "\(Int(buffer.format.sampleRate))Hz/\(buffer.format.channelCount)ch/\(buffer.format.commonFormat.rawValue)"
     }
@@ -176,7 +178,7 @@ final class AudioHealthMonitor {
     func report() {
         lock.lock()
         defer { lock.unlock() }
-        guard !stopped else { return }
+        guard !stopped, let context else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let state = buffers == 0 ? "no_buffers" : (!levelSupported ? "level_unknown" : (nonzero ? (peak > 0.00005 ? "signal" : "quiet") : "digital_silence"))
         let peakDB = peak > 0 ? String(format: "%.1f", 20 * log10(peak)) : "-inf"
@@ -190,6 +192,6 @@ final class AudioHealthMonitor {
         stopped = true
         lock.unlock()
         timer?.cancel()
-        Diagnostics.event("audio.monitor.stop", context)
+        if let context { Diagnostics.event("audio.monitor.stop", context) }
     }
 }

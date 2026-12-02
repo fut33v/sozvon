@@ -23,6 +23,41 @@ struct ContentView: View {
             }
         }
         .background(Color(nsColor: .windowBackgroundColor))
+        .overlay {
+            if transcriber.isListening {
+                Rectangle()
+                    .fill(Color.red.opacity(0.19))
+                    .overlay { Rectangle().strokeBorder(.red.opacity(0.7), lineWidth: 2) }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .onAppear { transcriber.setPreviewVisible(true) }
+        .onDisappear { transcriber.setPreviewVisible(false) }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { notification in
+            guard (notification.object as? NSWindow)?.canBecomeMain == true else { return }
+            transcriber.setPreviewVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeMainNotification)) { notification in
+            guard let window = notification.object as? NSWindow, window.isVisible, !window.isMiniaturized else { return }
+            transcriber.setPreviewVisible(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didMiniaturizeNotification)) { _ in
+            transcriber.setPreviewVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didDeminiaturizeNotification)) { _ in
+            transcriber.setPreviewVisible(true)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didHideNotification)) { _ in
+            transcriber.setPreviewVisible(false)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didUnhideNotification)) { _ in
+            let hasVisibleWindow = NSApp.windows.contains { $0.canBecomeMain && $0.isVisible && !$0.isMiniaturized }
+            transcriber.setPreviewVisible(hasVisibleWindow)
+        }
+        .onChange(of: transcriber.selectedMicrophone) { _ in
+            transcriber.refreshAudioPreview()
+        }
         .onChange(of: transcriber.selectedAudioSource) { _ in
             transcriber.refreshPermissionStatus()
         }
@@ -74,6 +109,7 @@ struct ContentView: View {
             }
             .keyboardShortcut(.space, modifiers: [.command])
             .buttonStyle(.borderedProminent)
+            .tint(transcriber.isListening ? .red : .accentColor)
             .disabled(!transcriber.canStart && !transcriber.isActive)
         }
         .padding(.horizontal, 22)
