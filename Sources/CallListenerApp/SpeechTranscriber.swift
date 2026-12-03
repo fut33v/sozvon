@@ -1,7 +1,7 @@
 import AppKit
 import AVFoundation
+import Combine
 import Speech
-import SwiftUI
 
 final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     @Published var selectedAudioSource: AudioSource = .callAudio
@@ -278,13 +278,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         return FileManager.default.fileExists(atPath: store.audioURL(for: selectedSession).path)
     }
 
-    var statusColor: Color {
-        if isActive {
-            return .red
-        }
-        return canStart ? .secondary : .orange
-    }
-
     private func separatedTranscript(for speakers: Set<TranscriptSpeaker>) -> String {
         selectedDisplaySegments
             .filter { speakers.contains($0.speaker) }
@@ -298,11 +291,13 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             .split { $0.isWhitespace || $0.isNewline }
             .count
 
-        switch words {
-        case 0:
-            return "0 слов"
+        if (11...14).contains(words % 100) {
+            return "\(words) слов"
+        }
+
+        switch words % 10 {
         case 1:
-            return "1 слово"
+            return "\(words) слово"
         case 2...4:
             return "\(words) слова"
         default:
@@ -319,10 +314,10 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
         switch (speechStatus, microphoneStatus) {
         case (.authorized, .authorized):
-            statusText = "Готов к прослушиванию"
+            statusText = "Готов к записи"
             canStart = true
         case (.authorized, .notDetermined), (.notDetermined, .authorized), (.notDetermined, .notDetermined):
-            statusText = "Готов к прослушиванию"
+            statusText = "Готов к записи"
             canStart = true
         case (_, .denied), (_, .restricted):
             statusText = "Нет доступа к микрофону"
@@ -345,7 +340,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
 
         switch (speechStatus, microphoneAllowed) {
         case (.authorized, true):
-            statusText = "Готов к прослушиванию"
+            statusText = "Готов к записи"
             canStart = true
             return true
         case (.authorized, false):
@@ -658,13 +653,13 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         stopCurrentRecognition(finalizeSession: true)
-        statusText = error?.localizedDescription ?? "Готов к прослушиванию"
+        statusText = error?.localizedDescription ?? "Готов к записи"
     }
 
     @MainActor
     func stopListening() {
         stopCurrentRecognition(finalizeSession: true)
-        statusText = canStart ? "Готов к прослушиванию" : statusText
+        statusText = canStart ? "Готов к записи" : statusText
     }
 
     @MainActor
@@ -1501,7 +1496,7 @@ extension SpeechTranscriber: SFSpeechRecognizerDelegate {
             if !available && self.isListening {
                 self.stopCurrentRecognition(finalizeSession: true)
             }
-            self.statusText = available ? "Готов к прослушиванию" : "Распознавание речи сейчас недоступно"
+            self.statusText = available ? "Готов к записи" : "Распознавание речи сейчас недоступно"
         }
     }
 }

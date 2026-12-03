@@ -5,54 +5,75 @@ struct AudioInputsBar: View {
 
     var body: some View {
         HStack(spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 10) {
-                    Label("Микрофон", systemImage: "mic")
-                        .fixedSize()
-                    microphonePicker
-                }
-                .frame(height: 24)
-                meter(for: .me, title: "Микрофон")
+            channel(title: "Микрофон", icon: "mic", speaker: .me) {
+                microphonePicker
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
 
-            Divider()
-                .frame(height: 38)
+            Rectangle()
+                .fill(Studio.line)
+                .frame(width: 1, height: 34)
+                .accessibilityHidden(true)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Label("Звонок", systemImage: "speaker.wave.2")
-                    .frame(height: 24)
-                    .help("Системный звук Mac")
-                meter(for: .them, title: "Звонок")
+            channel(title: "Звук звонка", icon: "speaker.wave.2", speaker: .them) {
+                EmptyView()
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .help("Системный звук Mac")
         }
-        .font(.system(size: 12, weight: .medium))
-        .padding(.horizontal, 22)
-        .padding(.vertical, 9)
-        .background(Color(nsColor: .controlBackgroundColor))
+        .padding(.horizontal, 24)
+        .padding(.vertical, 11)
+        .background(transcriber.isListening ? Studio.accentWash : Studio.well)
+    }
+
+    private func channel<Accessory: View>(
+        title: String,
+        icon: String,
+        speaker: TranscriptSpeaker,
+        @ViewBuilder accessory: () -> Accessory
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 7) {
+                Label(title, systemImage: icon)
+                    .font(.system(size: 12, weight: .semibold))
+                    .fixedSize()
+                Spacer(minLength: 0)
+                accessory()
+            }
+            .frame(height: 22)
+
+            meter(for: speaker, title: title)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var microphonePicker: some View {
         let defaultName = transcriber.selectedMicrophoneID == nil
             ? (transcriber.activeMicrophone ?? transcriber.defaultMicrophone)?.name
             : transcriber.defaultMicrophone?.name
+        let displayedName = transcriber.activeMicrophone?.name ?? transcriber.selectedMicrophone?.name
+            ?? (transcriber.selectedMicrophoneID == nil ? "По умолчанию" : "Устройство недоступно")
 
-        return Picker("Устройство микрофона", selection: $transcriber.selectedMicrophoneID) {
-            Text(defaultName.map { "По умолчанию · \($0)" } ?? "По умолчанию").tag(nil as String?)
-            ForEach(transcriber.microphones) { device in
-                Text(device.name).tag(Optional(device.id))
+        return Menu {
+            Picker("Устройство микрофона", selection: $transcriber.selectedMicrophoneID) {
+                Text(defaultName.map { "По умолчанию · \($0)" } ?? "По умолчанию").tag(nil as String?)
+                ForEach(transcriber.microphones) { device in
+                    Text(device.name).tag(Optional(device.id))
+                }
+                if let selectedID = transcriber.selectedMicrophoneID, transcriber.selectedMicrophone == nil {
+                    Text(transcriber.activeMicrophone?.name ?? "Устройство недоступно").tag(Optional(selectedID))
+                }
             }
-            if let selectedID = transcriber.selectedMicrophoneID, transcriber.selectedMicrophone == nil {
-                Text(transcriber.activeMicrophone?.name ?? "Устройство недоступно").tag(Optional(selectedID))
-            }
+        } label: {
+            Text(displayedName)
+                .font(.system(size: 11))
+                .lineLimit(1)
         }
-        .pickerStyle(.menu)
-        .labelsHidden()
-        .lineLimit(1)
-        .frame(maxWidth: .infinity)
+        .menuStyle(.borderlessButton)
+        .tint(Studio.muted)
+        .frame(maxWidth: 168, alignment: .trailing)
+        .accessibilityLabel("Устройство микрофона")
+        .accessibilityValue(displayedName)
         .disabled(transcriber.isActive)
-        .help("Вход для следующего сеанса в режиме «Микрофон» или «Оба»")
+        .help("Микрофон для следующей записи: \(displayedName)")
     }
 
     @ViewBuilder
@@ -71,10 +92,12 @@ private struct AudioLevelMeter: View {
     let title: String
     let level: AudioInputLevel
 
+    private let segmentCount = 18
+
     private var status: String {
         switch level {
         case .off: return "Выкл."
-        case .connecting: return "Подключаю…"
+        case .connecting: return "Подключение"
         case .noData: return "Нет данных"
         case .silence: return "Тишина"
         case .unknown: return "Уровень неизвестен"
@@ -85,34 +108,42 @@ private struct AudioLevelMeter: View {
         }
     }
 
-    private let segmentCount = 16
+    private var statusColor: Color {
+        switch level {
+        case .signal: return Studio.signal
+        case .permissionRequired, .unavailable, .captureUnavailable, .noData: return Studio.warning
+        default: return Studio.muted
+        }
+    }
 
     private func color(for segment: Int) -> Color {
         guard case let .signal(fraction) = level, Double(segment) < fraction * Double(segmentCount) else {
-            return .secondary.opacity(0.18)
+            return Studio.muted.opacity(0.20)
         }
         switch segment {
-        case 15: return .red
-        case 12...14: return .orange
-        default: return .green
+        case 17: return Studio.accent
+        case 14...16: return Studio.warning
+        default: return Studio.signal
         }
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 3) {
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
                 ForEach(0..<segmentCount, id: \.self) { segment in
-                    Capsule().fill(color(for: segment))
+                    RoundedRectangle(cornerRadius: 1.5).fill(color(for: segment))
                 }
             }
-            .frame(height: 8)
+            .frame(height: 6)
             .accessibilityHidden(true)
 
             Text(status)
-                .font(.system(size: 11))
-                .foregroundStyle(.secondary)
-                .frame(width: 110, alignment: .trailing)
-                .accessibilityLabel(Text("\(title) · \(status)"))
+                .font(.system(size: 10, weight: .medium))
+                .foregroundStyle(statusColor)
+                .lineLimit(1)
+                .frame(width: 100, alignment: .trailing)
+                .accessibilityLabel("\(title) · \(status)")
         }
+        .frame(height: 15)
     }
 }
