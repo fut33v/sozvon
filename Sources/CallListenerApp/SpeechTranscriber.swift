@@ -57,7 +57,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
     private var captureCleanup: Task<Void, Never>?
     private var startupID: UUID?
     private var channels: [TranscriptSpeaker: ChannelPipeline] = [:]
-    private var completedChannelSegments: [TranscriptSpeaker: [TranscriptSegment]] = [:]
     private var liveWhisperSegments: [TranscriptSpeaker: [TranscriptSegment]] = [:]
     private var liveWhisperTask: Task<Void, Never>?
     private var liveWhisperChunkRecorder: LiveWhisperChunkRecorder?
@@ -588,10 +587,7 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
                 Diagnostics.event("recognition.finished", "session=\(diagnosticSession) speaker=\(speaker.rawValue) final=\(result?.isFinal ?? false) error=\(error.map { Diagnostics.error($0) } ?? "none")")
                 DispatchQueue.main.async {
                     guard self.activeSessionID == sessionID else { return }
-                    self.channelDidFinish(
-                        speaker: speaker,
-                        error: error
-                    )
+                    self.channelDidFinish(speaker: speaker)
                 }
             }
         }
@@ -615,45 +611,16 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         updateActiveTranscript()
     }
 
-    /// One channel failing must not discard the other channel's transcript, so the
-    /// session is only finalized once every channel has stopped.
+    /// Recognition can end during an active call. The recorder has its own lifetime.
     @MainActor
-    private func channelDidFinish(
-        speaker: TranscriptSpeaker,
-        error: Error?
-    ) {
+    private func channelDidFinish(speaker: TranscriptSpeaker) {
         guard let pipeline = channels[speaker] else {
             return
         }
 
-        if selectedAudioSource.labelsSpeakers {
-            guard pipeline.stopRecognition() else { return }
-            updateActiveTranscript()
-
-            if let error {
-                statusText = "\(speaker.title): live остановлен, запись продолжается (\(error.localizedDescription))"
-            }
-
-            return
-        }
-
-        if !pipeline.segments.isEmpty {
-            completedChannelSegments[speaker, default: []].append(contentsOf: pipeline.segments)
-        }
-
-        channels[speaker] = nil
-        pipeline.stop()
-
-        guard channels.isEmpty else {
-            if error != nil {
-                statusText = "\(speaker.title): канал остановлен, продолжаю"
-            }
-            updateActiveTranscript()
-            return
-        }
-
-        stopCurrentRecognition(finalizeSession: true)
-        statusText = error?.localizedDescription ?? "Готов к записи"
+        guard pipeline.stopRecognition() else { return }
+        updateActiveTranscript()
+        statusText = "\(speaker.title): распознавание остановилось, аудио пишется"
     }
 
     @MainActor
@@ -1031,10 +998,24 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             pipeline.appendSpeechBuffer(buffer)
         }, appendAudioBuffer: { buffer in
             pipeline.recorder.append(buffer)
+        }, captureHealth: {
+            pipeline.recorder.captureHealth
+        }, appendGap: { frames, format in
+            pipeline.recorder.appendGap(frames: frames, format: format)
         }, reportError: { [weak self] message in
             DispatchQueue.main.async {
                 guard let self, self.activeSessionID == sessionID else { return }
                 self.statusText = message
+            }
+        }, reportRestored: { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.activeSessionID == sessionID,
+                      self.statusText == SystemAudioCapture.reconnectingStatus else { return }
+                if pipeline.task == nil {
+                    self.statusText = "\(pipeline.speaker.title): распознавание остановилось, аудио пишется"
+                } else {
+                    self.statusText = self.selectedAudioSource.listeningStatus
+                }
             }
         })
 
@@ -1088,9 +1069,8 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         }
 
         let activeSegments = channels.values.flatMap { $0.segments }
-        let completedSegments = completedChannelSegments.values.flatMap { $0 }
         let whisperSegments = liveWhisperSegments.values.flatMap { $0 }
-        let allSegments = (activeSegments + completedSegments + whisperSegments)
+        let allSegments = (activeSegments + whisperSegments)
             .sorted { $0.startSeconds < $1.startSeconds }
 
         sessions[index].segments = allSegments
@@ -1123,7 +1103,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
         let session = sessions.remove(at: index)
         store.deleteAudio(for: session)
         store.deleteTranscriptFiles(for: session)
-        completedChannelSegments.removeAll()
         liveWhisperSegments.removeAll()
 
         if selectedSessionID == id {
@@ -1445,7 +1424,6 @@ final class SpeechTranscriber: NSObject, ObservableObject, @unchecked Sendable {
             persistSessions()
         }
 
-        completedChannelSegments.removeAll()
         liveWhisperSegments.removeAll()
         refreshAudioPreview()
     }
@@ -1493,8 +1471,10 @@ extension SpeechTranscriber: SFSpeechRecognizerDelegate {
     func speechRecognizer(_ speechRecognizer: SFSpeechRecognizer, availabilityDidChange available: Bool) {
         DispatchQueue.main.async {
             self.canStart = available
-            if !available && self.isListening {
-                self.stopCurrentRecognition(finalizeSession: true)
+            if self.isActive {
+                guard !available, let pipeline = self.channels.values.first(where: { $0.recognizer === speechRecognizer }) else { return }
+                self.channelDidFinish(speaker: pipeline.speaker)
+                return
             }
             self.statusText = available ? "Готов к записи" : "Распознавание речи сейчас недоступно"
         }

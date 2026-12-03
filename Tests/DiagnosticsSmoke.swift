@@ -6,6 +6,7 @@ struct DiagnosticsSmoke {
     static func main() throws {
         // This harness must run against its own temporary log directory.
         precondition(ProcessInfo.processInfo.environment["SOZVON_DIAGNOSTICS_DIR"] != nil)
+        checkSystemAudioRecovery()
         let log = Diagnostics.directory.appendingPathComponent("diagnostics.log")
         let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 2, interleaved: true)!
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
@@ -60,14 +61,21 @@ struct DiagnosticsSmoke {
         let otherChannel = try AudioSessionRecorder(url: otherChannelURL) { _ in preconditionFailure("write failed") }
         recorder.append(recordingBuffer)
         guard case .signal = recorder.inputLevel else { preconditionFailure("recorded signal must reach the meter") }
+        let lastInput = recorder.captureHealth.lastBuffer
+        recorder.appendGap(frames: 32, format: recordingFormat)
+        precondition(recorder.captureHealth.lastBuffer == lastInput)
+        recordingBuffer.floatChannelData![1][0] = -0.25
+        recorder.append(recordingBuffer)
         precondition(otherChannel.inputLevel == .noData, "a signal must affect only its own channel")
         otherChannel.stop()
         recorder.stop()
         let recorded = try AVAudioFile(forReading: recordingURL)
-        precondition(recorded.length == 1600, "instrumentation must preserve audio frames")
-        let read = AVAudioPCMBuffer(pcmFormat: recorded.processingFormat, frameCapacity: 1600)!
+        precondition(recorded.length == 3232, "both sides of a handoff must remain in the same file")
+        let read = AVAudioPCMBuffer(pcmFormat: recorded.processingFormat, frameCapacity: 3232)!
         try recorded.read(into: read)
         precondition(abs(read.floatChannelData![1][0] - 0.5) < 0.00001, "instrumentation must preserve samples")
+        precondition((1600..<1632).allSatisfy { read.floatChannelData![1][$0] == 0 })
+        precondition(abs(read.floatChannelData![1][1632] + 0.25) < 0.00001)
         Diagnostics.event("test.error", Diagnostics.error(NSError(domain: "test", code: 12, userInfo: [NSLocalizedDescriptionKey: "SECRET_TRANSCRIPT"])))
         Diagnostics.event("test.throttled", throttleKey: "test")
         Diagnostics.event("test.throttled", throttleKey: "test")
@@ -91,5 +99,39 @@ struct DiagnosticsSmoke {
         let archives = try FileManager.default.contentsOfDirectory(atPath: Diagnostics.directory.path).filter { $0.hasPrefix("diagnostics.") }
         precondition(archives.count == 4, "retention must stay bounded")
         print("PASS: silence / callback stall / signal / quiet / unsupported PCM; recorded samples; error privacy; throttling; permissions; rotation")
+    }
+
+    private static func checkSystemAudioRecovery() {
+        var recovery = SystemAudioRecovery(startedAt: 0)
+        // Incident: ScreenCaptureKit kept delivering PCM, but the samples went to
+        // zero. No stream error or change of the default output was reported.
+        let beforeDrop = AudioCaptureHealth(lastBuffer: 10, lastNonzero: 10, measuresSilence: true)
+        precondition(recovery.pendingReason(at: 10, health: beforeDrop) == nil)
+        let zeroPCM = AudioCaptureHealth(lastBuffer: 26, lastNonzero: 10, measuresSilence: true)
+        precondition(recovery.pendingReason(at: 26, health: zeroPCM) == .digitalSilence)
+        recovery.didAttempt(.digitalSilence, at: 26)
+        let stillQuiet = AudioCaptureHealth(lastBuffer: 90, lastNonzero: 10, measuresSilence: true)
+        precondition(recovery.pendingReason(at: 90, health: stillQuiet) == nil,
+                     "a genuine pause or failed probe must not cause a restart loop")
+
+        recovery.noteRouteChange(at: 91)
+        recovery.noteRouteChange(at: 91.2)
+        precondition(recovery.pendingReason(at: 91.3, health: stillQuiet) == nil)
+        let signal = AudioCaptureHealth(lastBuffer: 92, lastNonzero: 92, measuresSilence: true)
+        precondition(recovery.pendingReason(at: 92, health: signal) == .routeChanged)
+        recovery.didAttempt(.routeChanged, at: 92)
+        precondition(recovery.pendingReason(at: 92, health: signal) == nil)
+
+        precondition(recovery.pendingReason(at: 96, health: signal) == .noBuffers)
+        recovery.didAttempt(.noBuffers, at: 96)
+        precondition(recovery.pendingReason(at: 97, health: signal) == nil, "stalled streams need backoff")
+        precondition(recovery.pendingReason(at: 100, health: signal) == .noBuffers)
+
+        let unknownFormat = AudioCaptureHealth(lastBuffer: 40, lastNonzero: nil, measuresSilence: false)
+        var newStream = SystemAudioRecovery(startedAt: 0)
+        precondition(newStream.pendingReason(at: 40, health: unknownFormat) == nil)
+        newStream.noteStreamFailure()
+        precondition(newStream.pendingReason(at: 40, health: unknownFormat) == .streamStopped)
+        print("PASS: live callbacks with digital silence, debounced route changes, stalled callbacks and stream errors")
     }
 }

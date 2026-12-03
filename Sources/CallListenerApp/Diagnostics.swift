@@ -97,6 +97,7 @@ final class AudioHealthMonitor {
     private let started = ProcessInfo.processInfo.systemUptime
     private var lastBuffer: TimeInterval?
     private var lastSignal: TimeInterval?
+    private var lastNonzero: TimeInterval?
     private var meterPeak: Float = 0
     private var meterSupported = true
     private var buffers = 0
@@ -147,6 +148,7 @@ final class AudioHealthMonitor {
         meterPeak = max(maximum, meterPeak * Float(exp(-8 * elapsed)))
         meterSupported = supported
         lastBuffer = now
+        if hasNonzero { lastNonzero = now }
         guard context != nil else { return }
         buffers += 1
         if buffer.format.sampleRate > 0 { seconds += Double(buffer.frameLength) / buffer.format.sampleRate }
@@ -155,6 +157,12 @@ final class AudioHealthMonitor {
         levelSupported = levelSupported && supported
         if maximum > 0.00005 { lastSignal = now }
         format = "\(Int(buffer.format.sampleRate))Hz/\(buffer.format.channelCount)ch/\(buffer.format.commonFormat.rawValue)"
+    }
+
+    var captureHealth: AudioCaptureHealth {
+        lock.lock()
+        defer { lock.unlock() }
+        return AudioCaptureHealth(lastBuffer: lastBuffer, lastNonzero: lastNonzero, measuresSilence: meterSupported)
     }
 
     func inputLevel(now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> AudioInputLevel {

@@ -20,6 +20,7 @@ enum SystemAudioCaptureError: LocalizedError {
 }
 
 final class SystemAudioCapture: NSObject {
+    static let reconnectingStatus = "Звук звонка пропал. Переподключаю захват"
     static let speechFormat = AVAudioFormat(
         commonFormat: .pcmFormatFloat32,
         sampleRate: 16_000,
@@ -33,9 +34,24 @@ final class SystemAudioCapture: NSObject {
     private let outputQueue = DispatchQueue(label: "local.call-listener.system-audio")
     private let appendSpeechBuffer: ((AVAudioPCMBuffer) -> Void)?
     private let appendAudioBuffer: (AVAudioPCMBuffer) -> Void
+    private let captureHealth: (() -> AudioCaptureHealth)?
+    private let appendGap: ((AVAudioFramePosition, AVAudioFormat) -> Void)?
     private let reportError: (String) -> Void
+    private let reportRestored: () -> Void
+    // Stream ownership and recovery run on the main actor. Only the selected
+    // stream can deliver samples on outputQueue.
     private var stream: SCStream?
+    private var openingStream: SCStream?
+    private var openingError: Error?
     private var starting: Task<Void, Error>?
+    private var watchdog: Task<Void, Never>?
+    private var routeObserver: SystemAudioRouteObserver?
+    private var recovery: SystemAudioRecovery?
+    private var missingSignalSince: TimeInterval?
+    private var canOpenStream = true
+    private var outputStream: SCStream?
+    private var lastOutputEnd: CMTime?
+    private var joiningStream = false
     private var audioConverter: AVAudioConverter?
     private let targetFormat = SystemAudioCapture.speechFormat
     private var trailingSilentSpeechBuffersRemaining = 0
@@ -46,25 +62,40 @@ final class SystemAudioCapture: NSObject {
     init(
         appendSpeechBuffer: ((AVAudioPCMBuffer) -> Void)? = nil,
         appendAudioBuffer: @escaping (AVAudioPCMBuffer) -> Void,
-        reportError: @escaping (String) -> Void = { _ in }
+        captureHealth: (() -> AudioCaptureHealth)? = nil,
+        appendGap: ((AVAudioFramePosition, AVAudioFormat) -> Void)? = nil,
+        reportError: @escaping (String) -> Void = { _ in },
+        reportRestored: @escaping () -> Void = {}
     ) {
         self.appendSpeechBuffer = appendSpeechBuffer
         self.appendAudioBuffer = appendAudioBuffer
+        self.captureHealth = captureHealth
+        self.appendGap = appendGap
         self.reportError = reportError
+        self.reportRestored = reportRestored
     }
 
     @MainActor
     func start() async throws {
-        let task = Task { try await startStream() }
+        let task = Task {
+            let initialStream = try await openStream()
+            guard canOpenStream, !Task.isCancelled else {
+                await closeStream(initialStream)
+                throw CancellationError()
+            }
+            selectStream(initialStream)
+            if captureHealth != nil { startWatchdog() }
+        }
         starting = task
         defer { starting = nil }
         try await task.value
     }
 
     @MainActor
-    private func startStream() async throws {
+    private func openStream() async throws -> SCStream {
         Diagnostics.event("capture.system.start", Diagnostics.audioRoute())
         let content = try await SCShareableContent.current
+        guard canOpenStream, !Task.isCancelled else { throw CancellationError() }
 
         guard let display = content.displays.first else {
             throw SystemAudioCaptureError.noDisplay
@@ -91,28 +122,109 @@ final class SystemAudioCapture: NSObject {
 
         let stream = SCStream(filter: filter, configuration: configuration, delegate: self)
         try stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: outputQueue)
+        openingStream = stream
+        defer {
+            openingStream = nil
+            openingError = nil
+        }
+        do {
+            try await stream.startCapture()
+            if let openingError { throw openingError }
+        } catch {
+            Diagnostics.event("capture.system.start.failed", Diagnostics.error(error))
+            try? stream.removeStreamOutput(self, type: .audio)
+            throw error
+        }
+        Diagnostics.event("capture.system.started")
+        return stream
+    }
 
-        self.stream = stream
+    @MainActor
+    private func selectStream(_ replacement: SCStream) {
+        stream = replacement
+        outputQueue.sync {
+            joiningStream = lastOutputEnd != nil
+            outputStream = replacement
+        }
+    }
 
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            stream.startCapture { error in
-                if let error {
-                    Diagnostics.event("capture.system.start.failed", Diagnostics.error(error))
-                    continuation.resume(throwing: error)
-                } else {
-                    Diagnostics.event("capture.system.started")
-                    continuation.resume(returning: ())
-                }
+    @MainActor
+    private func startWatchdog() {
+        recovery = SystemAudioRecovery(startedAt: ProcessInfo.processInfo.systemUptime)
+        routeObserver = SystemAudioRouteObserver { [weak self] in
+            Task { @MainActor [weak self] in self?.audioRouteDidChange() }
+        }
+        watchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
+                guard let self, self.canOpenStream else { return }
+                await self.recoverIfNeeded()
+            }
+        }
+    }
+
+    @MainActor
+    func audioRouteDidChange() {
+        recovery?.noteRouteChange(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    @MainActor
+    private func recoverIfNeeded() async {
+        guard let captureHealth else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let health = captureHealth()
+        if let missingSignalSince, let lastNonzero = health.lastNonzero, lastNonzero > missingSignalSince {
+            self.missingSignalSince = nil
+            reportRestored()
+        }
+        guard let reason = recovery?.pendingReason(at: now, health: health) else { return }
+        recovery?.didAttempt(reason, at: now)
+        if reason == .streamStopped || reason == .noBuffers, missingSignalSince == nil {
+            missingSignalSince = now
+            reportError(Self.reconnectingStatus)
+        }
+        Diagnostics.event("capture.system.recovery.begin", "reason=\(reason.rawValue)")
+        do {
+            let replacement = try await openStream()
+            guard canOpenStream, !Task.isCancelled else {
+                await closeStream(replacement)
+                return
+            }
+            let previous = stream
+            selectStream(replacement)
+            Diagnostics.event("capture.system.recovery.switched", "reason=\(reason.rawValue)")
+            if let previous { await closeStream(previous) }
+        } catch {
+            guard canOpenStream, !Task.isCancelled else { return }
+            Diagnostics.event("capture.system.recovery.failed", "reason=\(reason.rawValue) \(Diagnostics.error(error))")
+            if Self.userEndedCapture(error) {
+                disableRecovery()
+                reportError("Захват звука звонка отключён")
             }
         }
     }
 
     @MainActor
     func stop() async {
+        disableRecovery()
         _ = try? await starting?.value
+        await watchdog?.value
+        watchdog = nil
         guard let stream else { return }
         self.stream = nil
+        await closeStream(stream)
+    }
 
+    @MainActor
+    private func disableRecovery() {
+        canOpenStream = false
+        routeObserver = nil
+        watchdog?.cancel()
+        outputQueue.sync { outputStream = nil }
+    }
+
+    @MainActor
+    private func closeStream(_ stream: SCStream) async {
         Diagnostics.event("capture.system.stop.requested")
         do {
             try await stream.stopCapture()
@@ -120,16 +232,22 @@ final class SystemAudioCapture: NSObject {
         } catch {
             Diagnostics.event("capture.system.stopped", Diagnostics.error(error))
         }
+        try? stream.removeStreamOutput(self, type: .audio)
+    }
+
+    private static func userEndedCapture(_ error: Error) -> Bool {
+        let error = error as NSError
+        guard error.domain == SCStreamErrorDomain else { return false }
+        return error.code == SCStreamError.Code.userDeclined.rawValue
+            || error.code == SCStreamError.Code.userStopped.rawValue
     }
 
     private func handle(sampleBuffer: CMSampleBuffer) {
         guard sampleBuffer.isValid, CMSampleBufferDataIsReady(sampleBuffer) else { return }
 
         do {
-            let sourceBuffer = try makeSourceBuffer(from: sampleBuffer)
-            if sourceBuffer.frameLength > 0 {
-                appendAudioBuffer(sourceBuffer)
-            }
+            guard let sourceBuffer = try makeSourceBuffer(from: sampleBuffer) else { return }
+            appendAudioBuffer(sourceBuffer)
 
             guard let appendSpeechBuffer else { return }
             let speechBuffer = try makeSpeechBuffer(from: sourceBuffer)
@@ -152,12 +270,26 @@ final class SystemAudioCapture: NSObject {
         }
     }
 
-    private func makeSourceBuffer(from sampleBuffer: CMSampleBuffer) throws -> AVAudioPCMBuffer {
-        guard let sourceFormat = sampleBuffer.audioFormat else {
+    private func makeSourceBuffer(from sampleBuffer: CMSampleBuffer) throws -> AVAudioPCMBuffer? {
+        guard let sourceFormat = sampleBuffer.audioFormat, sourceFormat.sampleRate > 0 else {
             throw SystemAudioCaptureError.missingAudioFormat
         }
 
-        let frameCount = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
+        let incomingFrames = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard incomingFrames > 0 else { return nil }
+        let timestamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        var offset = 0
+        var missing: AVAudioFramePosition = 0
+        if joiningStream, let previousEnd = lastOutputEnd, timestamp.isNumeric {
+            let frameDelta = CMTimeSubtract(timestamp, previousEnd).seconds * sourceFormat.sampleRate
+            if frameDelta.isFinite, abs(frameDelta) < Double(AVAudioFramePosition.max) {
+                if frameDelta <= -Double(incomingFrames) { return nil }
+                offset = Int(max(0, -frameDelta.rounded()))
+                missing = AVAudioFramePosition(max(0, frameDelta.rounded()))
+            }
+        }
+        let frameCount = AVAudioFrameCount(incomingFrames - offset)
+        guard frameCount > 0 else { return nil }
         guard let sourceBuffer = AVAudioPCMBuffer(pcmFormat: sourceFormat, frameCapacity: frameCount) else {
             throw SystemAudioCaptureError.unsupportedAudioFormat
         }
@@ -165,7 +297,7 @@ final class SystemAudioCapture: NSObject {
         sourceBuffer.frameLength = frameCount
         let copyStatus = CMSampleBufferCopyPCMDataIntoAudioBufferList(
             sampleBuffer,
-            at: 0,
+            at: Int32(offset),
             frameCount: Int32(frameCount),
             into: sourceBuffer.mutableAudioBufferList
         )
@@ -178,6 +310,14 @@ final class SystemAudioCapture: NSObject {
             )
         }
 
+        if missing > 0 {
+            appendGap?(missing, sourceFormat)
+            Diagnostics.event("capture.system.recovery.gap", "frames=\(missing)")
+        }
+        joiningStream = false
+        lastOutputEnd = timestamp.isNumeric
+            ? timestamp + CMTime(value: Int64(incomingFrames), timescale: Int32(sourceFormat.sampleRate))
+            : nil
         return sourceBuffer
     }
 
@@ -254,7 +394,7 @@ extension SystemAudioCapture: SCStreamOutput {
         didOutputSampleBuffer sampleBuffer: CMSampleBuffer,
         of type: SCStreamOutputType
     ) {
-        guard type == .audio else { return }
+        guard type == .audio, stream === outputStream else { return }
         handle(sampleBuffer: sampleBuffer)
     }
 }
@@ -292,8 +432,17 @@ private extension AVAudioPCMBuffer {
 
 extension SystemAudioCapture: SCStreamDelegate {
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        Diagnostics.event("capture.system.stopped.unexpectedly", Diagnostics.error(error))
-        reportError(error.localizedDescription)
+        Task { @MainActor in
+            guard canOpenStream, stream === self.stream || stream === openingStream else { return }
+            Diagnostics.event("capture.system.stopped.unexpectedly", Diagnostics.error(error))
+            if stream === openingStream { openingError = error }
+            if Self.userEndedCapture(error) {
+                disableRecovery()
+                reportError("Захват звука звонка отключён")
+            } else if stream === self.stream {
+                recovery?.noteStreamFailure()
+            }
+        }
     }
 }
 
